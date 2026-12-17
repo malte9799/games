@@ -7,10 +7,10 @@ initGame({
   title: "Bug Nudge",
   tag: "push every bug home",
   presets: [
-    { label: "Medium (standard)", values: [5,  6,  3] },
-    { label: "Easy",              values: [5,  5,  2] },
-    { label: "Hard",              values: [7,  10, 5] },
-    { label: "Harder",            values: [8,  12, 7] },
+    { label: "Medium (standard)", values: [6,  8,  4] },
+    { label: "Easy",              values: [5,  6,  3] },
+    { label: "Hard",              values: [7,  12, 6] },
+    { label: "Harder",            values: [8,  14, 8] },
   ],
   buttons: [
     { id: "btn-new",   label: "New puzzle", primary: true, onClick: () => newGame() },
@@ -21,7 +21,7 @@ initGame({
   sliders: [
     { id: "s-size",   label: "Grid size", min: 4, max: 10, step: 1, fmt: v => v + "×" + v },
     { id: "s-bugs",   label: "Bugs",      min: 2, max: 20, step: 1 },
-    { id: "s-remove", label: "Placements", min: 1, max: 10, step: 1 },
+    { id: "s-remove", label: "Placements", min: 1, max: 14, step: 1 },
   ],
   onPreset: ([s, b, r]) => { size = s; numBugs = b; numRemove = r; clamp(); syncSliderUI(); seed = Math.floor(Math.random() * 1e9); buildGame(); },
   onSlider: (id, v) => { if (id === "s-size") size = v; else if (id === "s-bugs") numBugs = v; else numRemove = v; },
@@ -37,9 +37,9 @@ initGame({
   },
 });
 
-let size = 5;
-let numBugs = 6;
-let numRemove = 3;
+let size = 6;
+let numBugs = 8;
+let numRemove = 4;
 
 let homes = [];
 let bugs = [];        // { i, j, x, y } — x/y are the animated draw positions
@@ -66,14 +66,59 @@ function hasNeighbour(ci, cj, list) {
 }
 
 // Generation step (the inverse of a placement): bugs two steps out move one
-// step in. Fails if two bugs would end up on the same cell.
+// step in. Returns how many bugs moved, or -1 (list untouched) if two bugs
+// would end up on the same cell.
 function pullSafe(list, cx, cy) {
-  const moved = list.map(b => onRing(b, cx, cy, PULL)
-    ? { i: b.i + Math.sign(cx - b.i), j: b.j + Math.sign(cy - b.j) }
-    : { i: b.i, j: b.j });
-  if (new Set(moved.map(m => m.i + "," + m.j)).size !== moved.length) return false;
+  let n = 0;
+  const moved = list.map(b => {
+    if (!onRing(b, cx, cy, PULL)) return { i: b.i, j: b.j };
+    n++;
+    return { i: b.i + Math.sign(cx - b.i), j: b.j + Math.sign(cy - b.j) };
+  });
+  if (new Set(moved.map(m => m.i + "," + m.j)).size !== moved.length) return -1;
   moved.forEach((m, k) => { list[k].i = m.i; list[k].j = m.j; });
-  return true;
+  return n;
+}
+
+// One backwards generation attempt from the solved homes `h`. In strict mode
+// every placement must nudge at least one bug (no "just click the empty home"
+// freebies) and at most `maxHome` bugs may already sit at home at the start.
+// Loose mode is the original generator, kept as a fallback for extreme slider
+// settings. Returns { startBugs, solution } or null.
+function tryGenerate(h, strict, maxHome) {
+  let b = h.map(e => ({ i: e.i, j: e.j, hi: e.i, hj: e.j }));
+  const removed = [];
+
+  for (let n = 0; n < numRemove; n++) {
+    if (strict) {
+      // try the bugs in random order and take the first one that works
+      const order = b.map((_, k) => k).sort(() => 0.5 - random());
+      let picked = false;
+      for (const r of order) {
+        const cell = b[r];
+        if (hasNeighbour(cell.i, cell.j, b)) continue;
+        const rest = b.filter((_, k) => k !== r).map(e => ({ ...e }));
+        if (pullSafe(rest, cell.i, cell.j) < 1) continue;
+        removed.push({ i: cell.i, j: cell.j });
+        b = rest;
+        picked = true;
+        break;
+      }
+      if (!picked) return null;
+    } else {
+      const r = Math.floor(random() * b.length);
+      const cell = b[r];
+      if (hasNeighbour(cell.i, cell.j, b)) return null;
+      removed.push({ i: cell.i, j: cell.j });
+      b.splice(r, 1);
+      if (pullSafe(b, cell.i, cell.j) < 0) return null;
+    }
+  }
+
+  // bugs already sitting on a home square (any home: they all look the same)
+  // make it trivial
+  if (b.filter(e => h.some(o => o.i === e.i && o.j === e.j)).length > maxHome) return null;
+  return { startBugs: b.map(e => ({ i: e.i, j: e.j })), solution: removed.reverse() };
 }
 
 // The nudges a placement on (ci, cj) would cause: [{ bug, ni, nj }], plus
@@ -88,39 +133,34 @@ function nudgesFor(ci, cj) {
   return { moves, blocked };
 }
 
+// Attempt schedule, hardest first: strict with nobody home, strict with one
+// bug home, then the original loose rules (up to two home).
+const GEN_STAGES = [
+  { tries: 1000, strict: true,  maxHome: 0 },
+  { tries: 2000, strict: true,  maxHome: 1 },
+  { tries: 10000, strict: false, maxHome: 2 },
+];
+
 function buildGame() {
-  for (let tries = 0; tries < 10000; tries++) {
-    randomSeed(seed);
-    let h = [];
-    for (let i = 0; i < size; i++)
-      for (let j = 0; j < size; j++) h.push({ i, j });
-    h = h.sort(() => 0.5 - random()).slice(0, numBugs);
+  for (const stage of GEN_STAGES) {
+    for (let tries = 0; tries < stage.tries; tries++) {
+      randomSeed(seed);
+      let h = [];
+      for (let i = 0; i < size; i++)
+        for (let j = 0; j < size; j++) h.push({ i, j });
+      h = h.sort(() => 0.5 - random()).slice(0, numBugs);
 
-    const b = h.map(e => ({ i: e.i, j: e.j, hi: e.i, hj: e.j }));
-    const removed = [];
-    let valid = true;
-
-    for (let n = 0; n < numRemove; n++) {
-      const r = Math.floor(random() * b.length);
-      const cell = b[r];
-      if (hasNeighbour(cell.i, cell.j, b)) { valid = false; break; }
-      removed.push({ i: cell.i, j: cell.j });
-      b.splice(r, 1);
-      if (!pullSafe(b, cell.i, cell.j)) { valid = false; break; }
+      const res = tryGenerate(h, stage.strict, stage.maxHome);
+      if (res) {
+        homes = h.map(e => ({ i: e.i, j: e.j }));
+        startBugs = res.startBugs;
+        solution = res.solution;
+        saveState();
+        restart();
+        return true;
+      }
+      seed++;
     }
-
-    // too many bugs already sitting at home makes it trivial
-    if (valid && b.filter(e => e.i === e.hi && e.j === e.hj).length >= 3) valid = false;
-
-    if (valid) {
-      homes = h.map(e => ({ i: e.i, j: e.j }));
-      startBugs = b.map(e => ({ i: e.i, j: e.j }));
-      solution = removed.reverse();
-      saveState();
-      restart();
-      return true;
-    }
-    seed++;
   }
   flashNote("Couldn't generate that — try fewer placements or a bigger grid.");
   return false;
@@ -461,8 +501,8 @@ function draw() {
     setStatus("solved — every bug is home", "solved");
     if (!wasSolved) {
       wasSolved = true;
-      // difficulty ~ placements (slider 1-10, presets are 2/3/5/7)
-      celebrate(1 + Math.round((numRemove - 1) / (10 - 1) * 2));
+      // difficulty ~ placements (slider 1-14, presets are 3/4/6/8)
+      celebrate(1 + Math.round((numRemove - 1) / (14 - 1) * 2));
     }
   } else {
     const home = homes.filter(h => bugs.some(b => b.i === h.i && b.j === h.j)).length;
