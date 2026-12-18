@@ -330,7 +330,7 @@ export async function createKart(env) {
   function beginRace(m) {
     if (destroyed) return;
     sel = { track: clamp(m.t | 0, 0, TRACKS.length), laps: LAPS.includes(m.l) ? m.l : 3, rseed: m.r >>> 0 };
-    rid = m.id;
+    rid = m.id; lastBegin = { t: m.t, l: m.l, r: m.r, id: m.id };
     loadWorld();
     parkOnGrid();
     world.clearItems(); items.clear(); bananas = [];
@@ -346,8 +346,12 @@ export async function createKart(env) {
     msgEl.classList.remove("on");
     sfx.unlock();
     cdShown = 4;
+    if (m.e > 0) {                           // joined a running race (reconnect): no countdown, continue at the race clock
+      cd = 0; phase = "race"; raceT = +m.e || 0; lapStart = raceT; center.innerHTML = "";
+    }
   }
-  let cdShown = 4;
+  let cdShown = 4, lastBegin = null;
+  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
   function countdownTick() {
     const n = Math.ceil(cd - 0.4);           // 3,2,1 bis zum GO bei cd = 0.4 … dann 0
     if (cd > 0.4) {
@@ -503,6 +507,10 @@ export async function createKart(env) {
       r.finT = +data.t || 0; results.set(from, r.finT); if (!firstFinAt) firstFinAt = performance.now();
     }));
     offs.push(net.onEvent("leave", (p) => { const r = p && rem.get(p.id); if (r) { r.left = true; models[r.idx] && (models[r.idx].root.visible = false); } }));
+    offs.push(net.onEvent("join", (p) => {   // returning seat: visible and counted again; the host brings it into the running race
+      const r = p && rem.get(p.id); if (r) { r.left = false; models[r.idx] && (models[r.idx].root.visible = true); }
+      if (p && p.id !== meId) { sendBegin(p.id); if (isHost() && phase === "menu") pushSel(); }
+    }));
     offs.push(net.onEvent("host", () => { if (phase === "menu") renderMenu(); else if (phase === "done") renderResults(); }));
   }
 
@@ -796,6 +804,7 @@ export async function createKart(env) {
 
   return {
     go() { if (net && isHost()) pushSel(); },
+    resync(to) { sendBegin(to); if (phase === "menu") pushSel(); },
     menu: showMenu,
     destroy() {
       destroyed = true; cancelAnimationFrame(raf);

@@ -737,7 +737,7 @@ export default {
     function sendAction(type, data) {
       if (!state || state.phase !== "pick" || state.turnId !== myId) return;
       if (ctx.isHost) {
-        const pidx = ctx.players.findIndex((p) => p.id === myId);
+        const pidx = hostState ? hostState.ids.indexOf(myId) : -1;
         if (pidx >= 0) hostHandleAction(pidx, type, data);
       } else {
         ctx.send(type, data);
@@ -800,21 +800,31 @@ export default {
     }
 
     // ---- messages ----
-    ctx.onMessage("state", ({ data }) => applyState(data));
-    ctx.onMessage("hand", ({ data }) => {
+    ctx.onMessage("state", ({ data, from }) => { if (from === ctx.hostId && data) applyState(data); });
+    ctx.onMessage("hand", ({ data, from }) => {
+      if (from !== ctx.hostId || !data) return;
       myHand = data.cards ?? [];
       maybeAnimateAction();
     });
 
     // ---- host logic ----
     let hostState = null;
+    const gone = new Set();          // ids of players who left for good
+    const timers = new Set();
+    function later(fn, ms) {
+      const t = setTimeout(() => { timers.delete(t); fn(); }, ms);
+      timers.add(t);
+    }
+    function clearTimers() { for (const t of timers) clearTimeout(t); timers.clear(); }
+    const idAt = (i) => hostState.ids[i] ?? null;
+    const isActive = (i) => !gone.has(hostState.ids[i]) && hostState.lives[i] > 0;
 
-    function hostBroadcast() {
+    function hostPub() {
       const pub = {
         round: hostState.round,
         phase: hostState.phase,
-        turnId: ctx.players[hostState.turn]?.id ?? null,
-        knockerId: hostState.knocker >= 0 ? ctx.players[hostState.knocker]?.id ?? null : null,
+        turnId: idAt(hostState.turn),
+        knockerId: hostState.knocker >= 0 ? idAt(hostState.knocker) : null,
         deckCount: hostState.deck.length,
         discardTop: hostState.discard.length > 0 ? hostState.discard[hostState.discard.length - 1] : null,
         lives: {},
@@ -826,35 +836,44 @@ export default {
         winnerId: null,
         last: hostState.last || null,
       };
-      for (let i = 0; i < ctx.players.length; i++) {
-        pub.lives[ctx.players[i].id] = hostState.lives[i];
+      for (const pl of ctx.players) {
+        const i = hostState.ids.indexOf(pl.id);
+        pub.lives[pl.id] = i >= 0 ? hostState.lives[i] : 0;
       }
       if (hostState.phase === "roundEnd" || hostState.phase === "gameOver") {
         pub.scores = {};
         pub.revealedHands = {};
-        pub.losers = (hostState.losers ?? []).map((i) => ctx.players[i]?.id);
+        pub.losers = (hostState.losers ?? []).map((i) => idAt(i));
         pub.roundReason = hostState.roundReason;
-        for (let i = 0; i < ctx.players.length; i++) {
-          pub.scores[ctx.players[i].id] = handScore(hostState.hands[i]);
-          pub.revealedHands[ctx.players[i].id] = hostState.hands[i];
+        for (let i = 0; i < hostState.ids.length; i++) {
+          pub.scores[hostState.ids[i]] = handScore(hostState.hands[i]);
+          pub.revealedHands[hostState.ids[i]] = hostState.hands[i];
         }
-        pub.winnerId = hostState.phase === "gameOver" ? ctx.players[hostState.winner]?.id : null;
+        pub.winnerId = hostState.phase === "gameOver" ? idAt(hostState.winner) : null;
       }
-      ctx.send("state", pub);
+      return pub;
+    }
 
-      for (let i = 0; i < ctx.players.length; i++) {
-        const pid = ctx.players[i].id;
+    // to = one player (resync) or undefined = everybody
+    function hostSend(to) {
+      const pub = hostPub();
+      ctx.send("state", pub, to);
+      for (let i = 0; i < hostState.ids.length; i++) {
+        const pid = hostState.ids[i];
+        if (to && pid !== to) continue;
+        if (gone.has(pid)) continue;
         ctx.send("hand", { cards: hostState.hands[i] }, pid);
         if (pid === myId) myHand = hostState.hands[i];
       }
-
-      applyState(pub);
+      return pub;
     }
+
+    function hostBroadcast() { applyState(hostSend()); }
 
     function hostNewRound() {
       const deck = shuffle(buildDeck());
-      const players = ctx.players;
-      const pcount = players.length;
+      const ids = hostState.ids;
+      const pcount = ids.length;
       const hands = [];
       const discard = [];
       for (let i = 0; i < pcount; i++) hands.push([deck.pop(), deck.pop(), deck.pop()]);
@@ -870,34 +889,39 @@ export default {
         deck,
         discard,
         hands,
-        lives: hostState?.lives ?? Array(pcount).fill(hostState?.maxLives ?? 3),
-        maxLives: hostState?.maxLives ?? 3,
+        ids,
+        lives: hostState.lives,
+        maxLives: hostState.maxLives ?? 3,
         pcount,
         losers: null,
         roundReason: null,
         winner: -1,
         last: null,
-        seq: hostState?.seq ?? 0,
+        seq: hostState.seq ?? 0,
       };
 
       // Check instant 31
       for (let i = 0; i < pcount; i++) {
         if (handScore(hands[i]) === 31) { hostEndRound("fire", i); return; }
       }
+      // the first turn goes to the first player still in the game
+      let t = 0;
+      while (t < pcount - 1 && !isActive(t)) t++;
+      hostState.turn = t;
       hostBroadcast();
       scheduleAiIfNeeded();
     }
 
     function hostHandleAction(pidx, action, data) {
-      if (hostState.phase !== "pick") return;
+      if (!hostState || hostState.phase !== "pick") return;
       if (hostState.turn !== pidx) return;
 
       const hand = hostState.hands[pidx];
       hostState.seq = (hostState.seq ?? 0) + 1;
 
       if (action === "draw") {
-        const { from, discard: discardIdx } = data;
-        if (discardIdx < 0 || discardIdx > 2) return;
+        const { from, discard: discardIdx } = data || {};
+        if (!Number.isInteger(discardIdx) || discardIdx < 0 || discardIdx > 2) return;
         if (from === "deck") {
           if (hostState.deck.length === 0) hostReshuffleDeck();
           if (hostState.deck.length === 0) return;
@@ -910,7 +934,7 @@ export default {
           hostState.discard.push(hand[discardIdx]);
           hand[discardIdx] = drawn;
         }
-        hostState.last = { by: ctx.players[pidx]?.id ?? null, type: "draw", from, slot: discardIdx, seq: hostState.seq };
+        hostState.last = { by: idAt(pidx), type: "draw", from, slot: discardIdx, seq: hostState.seq };
         // Check 31
         if (handScore(hand) === 31) { hostEndRound("fire", pidx); return; }
       } else if (action === "knock") {
@@ -918,9 +942,9 @@ export default {
         hostState.knocker = pidx;
         hostState.knockRound = true;
         hostState.turnsAfterKnock = 0;
-        hostState.last = { by: ctx.players[pidx]?.id ?? null, type: "knock", seq: hostState.seq };
+        hostState.last = { by: idAt(pidx), type: "knock", seq: hostState.seq };
       } else {
-        hostState.last = { by: ctx.players[pidx]?.id ?? null, type: "pass", seq: hostState.seq };
+        hostState.last = { by: idAt(pidx), type: "pass", seq: hostState.seq };
       }
 
       hostAdvanceTurn();
@@ -929,12 +953,18 @@ export default {
     function hostAdvanceTurn() {
       if (hostState.knockRound) {
         hostState.turnsAfterKnock++;
-        if (hostState.turnsAfterKnock >= hostState.pcount) {
+        let live = 0;
+        for (let i = 0; i < hostState.pcount; i++) if (isActive(i)) live++;
+        if (hostState.turnsAfterKnock >= live) {
           hostEndRound("knock", hostState.knocker);
           return;
         }
       }
-      hostState.turn = (hostState.turn + 1) % hostState.pcount;
+      // skip players who left
+      for (let n = 0; n < hostState.pcount; n++) {
+        hostState.turn = (hostState.turn + 1) % hostState.pcount;
+        if (isActive(hostState.turn)) break;
+      }
       hostBroadcast();
       scheduleAiIfNeeded();
     }
@@ -949,12 +979,12 @@ export default {
 
     function hostEndRound(reason, whoKnocked) {
       const scores = hostState.hands.map(handScore);
-      const minScore = Math.min(...scores);
+      const minScore = Math.min(...scores.filter((_, i) => isActive(i)));
       const losers = [];
       if (reason === "fire") {
-        for (let i = 0; i < hostState.pcount; i++) if (i !== whoKnocked) losers.push(i);
+        for (let i = 0; i < hostState.pcount; i++) if (i !== whoKnocked && isActive(i)) losers.push(i);
       } else {
-        for (let i = 0; i < hostState.pcount; i++) if (scores[i] === minScore) losers.push(i);
+        for (let i = 0; i < hostState.pcount; i++) if (isActive(i) && scores[i] === minScore) losers.push(i);
       }
       for (const l of losers) {
         const penalty = reason !== "fire" && l === whoKnocked ? 2 : 1;
@@ -963,62 +993,95 @@ export default {
       hostState.losers = losers;
       hostState.roundReason = reason;
 
-      const alive = hostState.lives.filter((l) => l > 0).length;
+      let alive = 0;
+      for (let i = 0; i < hostState.pcount; i++) if (isActive(i)) alive++;
       if (alive <= 1) {
-        hostState.winner = hostState.lives.findIndex((l) => l > 0);
-        hostState.phase = "gameOver";
-        hostBroadcast();
-        setTimeout(() => ctx.end(), 6000);
+        hostGameOver();
       } else {
         hostState.phase = "roundEnd";
         hostBroadcast();
-        setTimeout(() => {
-          const toRemove = [];
-          for (let i = 0; i < hostState.lives.length; i++) if (hostState.lives[i] <= 0) toRemove.push(i);
-          toRemove.sort((a, b) => b - a);
-          for (const i of toRemove) {
-            hostState.hands.splice(i, 1);
-            hostState.lives.splice(i, 1);
-          }
-          hostState.pcount = hostState.lives.length;
-          hostNewRound();
-        }, 4200);
+        const hs = hostState;
+        later(() => { if (hostState === hs) hostNextRound(); }, 4200);
       }
+    }
+
+    function hostGameOver() {
+      hostState.winner = hostState.lives.findIndex((l, i) => isActive(i));
+      hostState.phase = "gameOver";
+      hostBroadcast();
+      later(() => ctx.end(), 6000);
+    }
+
+    // drop eliminated / departed players (all parallel arrays together), then deal again
+    function hostNextRound() {
+      for (let i = hostState.ids.length - 1; i >= 0; i--) {
+        if (!isActive(i)) {
+          hostState.ids.splice(i, 1);
+          hostState.hands.splice(i, 1);
+          hostState.lives.splice(i, 1);
+        }
+      }
+      hostState.pcount = hostState.ids.length;
+      if (hostState.pcount < 2) { hostState.pcount = hostState.ids.length; hostState.hands = hostState.ids.map(() => []); hostState.turn = 0; hostState.knocker = -1; hostState.winner = hostState.pcount ? 0 : -1; hostState.phase = "gameOver"; hostBroadcast(); later(() => ctx.end(), 6000); return; }
+      hostNewRound();
     }
 
     function scheduleAiIfNeeded() { /* every player is human; empty seats are handled on leave */ }
 
     // incoming intents (host only)
-    if (ctx.isHost) {
-      ctx.onMessage("draw", ({ data, from }) => {
-        const pidx = ctx.players.findIndex((p) => p.id === from);
-        if (pidx >= 0) hostHandleAction(pidx, "draw", data);
-      });
-      ctx.onMessage("pass", ({ data, from }) => {
-        const pidx = ctx.players.findIndex((p) => p.id === from);
-        if (pidx >= 0) hostHandleAction(pidx, "pass", {});
-      });
-      ctx.onMessage("knock", ({ data, from }) => {
-        const pidx = ctx.players.findIndex((p) => p.id === from);
-        if (pidx >= 0) hostHandleAction(pidx, "knock", {});
+    // registered on every client: after a host change the new host has to handle them too
+    for (const act of ["draw", "pass", "knock"]) {
+      ctx.onMessage(act, ({ data, from }) => {
+        if (!ctx.isHost || !hostState) return;
+        const pidx = hostState.ids.indexOf(from);
+        if (pidx >= 0 && isActive(pidx)) hostHandleAction(pidx, act, act === "draw" ? data : {});
       });
     }
 
-    // a player leaving mid-turn: skip them
+    // a player leaving for good: out of the rotation (and out of the game)
     ctx.onEvent("leave", (player) => {
-      if (!ctx.isHost || !hostState || hostState.phase !== "pick") return;
-      const pidx = ctx.players.findIndex((p) => p.id === player.id);
-      if (pidx === hostState.turn) hostAdvanceTurn();
+      gone.add(player.id);
+      if (!ctx.isHost || !hostState) return;
+      const pidx = hostState.ids.indexOf(player.id);
+      if (pidx < 0 || hostState.phase === "gameOver") return;
+      hostState.lives[pidx] = 0;
+      if (hostState.phase !== "pick") return;     // roundEnd: removed when the next round is dealt
+      let alive = 0;
+      for (let i = 0; i < hostState.pcount; i++) if (isActive(i)) alive++;
+      if (alive <= 1) hostGameOver();
+      else if (pidx === hostState.turn) hostAdvanceTurn();
+    });
+
+    // host changed: the new host does not know deck and hands, so the round is voided and dealt again
+    function takeOver() {
+      clearTimers();
+      const lives = state?.lives;
+      if (!lives) { hostState = null; return; }
+      const ids = ctx.players.map((p) => p.id).filter((id) => !gone.has(id) && (lives[id] ?? 0) > 0);
+      hostState = { ids, hands: ids.map(() => []), lives: ids.map((id) => lives[id]), maxLives: state.maxLives ?? 3, round: state.round ?? 0, seq: state.last?.seq ?? 0, phase: "transfer", turn: 0, knocker: -1, pcount: ids.length };
+      statusEl.textContent = "Gastgeberwechsel – neue Runde …";
+      const hs = hostState;
+      if (state.phase === "gameOver" || ids.length < 2) { later(() => ctx.end(), 3000); return; }
+      later(() => { if (hostState === hs) hostNewRound(); }, 3000);
+    }
+    ctx.onEvent("host", ({ you }) => {
+      if (you && ctx.isHost) { if (!hostState) takeOver(); }
+      else { clearTimers(); hostState = null; }
     });
 
     return {
       go() {
-        if (ctx.isHost) {
-          hostState = { maxLives: 3, lives: Array(ctx.players.length).fill(3) };
-          hostNewRound();
-        }
+        if (!ctx.isHost) return;
+        if (ctx.resumed && ctx.cachedState && ctx.cachedState()) { state = ctx.cachedState(); takeOver(); return; }
+        hostState = { maxLives: 3, ids: ctx.players.map((p) => p.id), lives: ctx.players.map(() => 3), round: 0, seq: 0 };
+        hostNewRound();
+      },
+      resync(to) {
+        if (!hostState || hostState.phase === "transfer") return;
+        hostSend(to);
       },
       destroy() {
+        clearTimers();
         if (p5inst) { p5inst.remove(); p5inst = null; }
         clearFlights();
       },

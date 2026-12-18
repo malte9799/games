@@ -111,7 +111,7 @@ const I18N = {
     info: [
       "Roll all five dice with the Roll button or <b>Space</b>. Click dice to hold them — they slide onto the rack — or drag them there and arrange them as you like. Then roll the rest again. You get three rolls per turn.",
       "Then write the result into one field of the card (every field only once, 13 rounds in all). Upper section: count only that number; 63 or more gives a bonus of 35. Lower section: sets and straights. A field you can't fill must be crossed out with a 0.",
-      "<b>Variants</b> (menu): Kniffel (Germany/Austria), Yahtzee (USA — a second Yahtzee scores +100 and works as a joker), Yatzy (Scandinavia — pairs, 15 fields, bonus 50) and Generala (Latin America — 10 fields, +5 on the first roll). Change the card style with the arrows at the top right of the card. Keys: <b>Space</b> roll · <b>1–5</b> hold (left to right) · <b>U</b> undo · <b>Esc</b> menu.",
+      "<b>Variants</b> (menu): Kniffel (Germany/Austria), Yahtzee (USA — a second Yahtzee scores +100 and works as a joker), Yatzy (Scandinavia — pairs, 15 fields, bonus 50) and Generala (Latin America — 10 fields, +5 on the first roll). Change the card style with the arrows at the top right of the card. Keys: <b>Space</b> roll · <b>1–5</b> hold (left to right) · <b>U</b> undo · <b>N</b> new game · <b>Esc</b> menu.",
     ],
   },
   de: {
@@ -162,7 +162,7 @@ const I18N = {
     info: [
       "Würfle alle fünf Würfel mit dem Knopf oder der <b>Leertaste</b>. Klicke Würfel an, um sie zu halten — sie rutschen auf die Ablage — oder zieh sie dorthin und ordne sie selbst an. Dann würfle den Rest nochmal. Pro Runde sind drei Würfe erlaubt.",
       "Trage das Ergebnis dann in genau ein Feld ein (jedes Feld nur einmal, insgesamt 13 Runden). Oben zählen nur die jeweiligen Augen; ab 63 gibt es 35 Bonus. Unten: Päsche, Full House, Straßen. Was nicht passt, wird mit einer 0 gestrichen.",
-      "<b>Varianten</b> (Menü): Kniffel (Deutschland/Österreich), Yahtzee (USA – ein zweiter Kniffel gibt +100 und ist ein Joker), Yatzy (Skandinavien – Paare, 15 Felder, Bonus 50) und Generala (Lateinamerika – 10 Felder, +5 im ersten Wurf). Den Kartenstil wechselst du mit den Pfeilen oben rechts an der Karte. Tasten: <b>Leertaste</b> würfeln · <b>1–5</b> halten (von links) · <b>U</b> zurück · <b>Esc</b> Menü.",
+      "<b>Varianten</b> (Menü): Kniffel (Deutschland/Österreich), Yahtzee (USA – ein zweiter Kniffel gibt +100 und ist ein Joker), Yatzy (Skandinavien – Paare, 15 Felder, Bonus 50) und Generala (Lateinamerika – 10 Felder, +5 im ersten Wurf). Den Kartenstil wechselst du mit den Pfeilen oben rechts an der Karte. Tasten: <b>Leertaste</b> würfeln · <b>1–5</b> halten (von links) · <b>U</b> zurück · <b>N</b> neues Spiel · <b>Esc</b> Menü.",
     ],
   },
 };
@@ -1912,10 +1912,10 @@ const hubPlayers = () => NET.players.map((p) => ({ id: p.id, name: p.name }));
 
 function onNet(m, from) {
   if (!m || typeof m !== "object" || !from) return;
-  if (m.t === "need") {                                   // somebody came back after a reload and asks where we are
-    if (MP && NET.isHost && MP.players.some((p) => p.id === from)) mpSend(mpSyncMsg(), from);
-  } else if (m.t === "sync") {                            // the host tells us the state of the running game
-    if (from !== NET.hostId || MP) return;
+  if (m.t === "need") {                                   // somebody came back after a reload and asks where we are (any peer that knows the game may answer)
+    if (MP && MP.players.some((p) => p.id === from)) mpSend(mpSyncMsg(), from);
+  } else if (m.t === "sync") {                            // the state of the running game: from the host, or (host reloaded) from a peer that kept it
+    if (MP ? from !== NET.hostId || !mpDiffers(m) : from !== NET.hostId && !NET.isHost) return;
     if (!D.length) { inbox = [[m, from]]; return; }
     const ps = cleanPlayers(m.players);
     mpStart(ps, m.rules, m);
@@ -1953,10 +1953,14 @@ function mpRematch() {
 // whole state of the running game, for a player who reloaded the page
 const mpSyncMsg = () => ({ t: "sync", rules: MP.rules, turn: MP.turn, over: MP.over,
   players: MP.players.map((p) => ({ id: p.id, name: p.name, cells: p.cur.cells, yb: p.cur.yb })) });
+// does a snapshot of the host differ from what this client shows? (a client that missed a "pick" would reject every later message)
+const mpCount = (cells) => CATS.reduce((n, c) => n + (cells && cells[c] != null ? 1 : 0), 0);
+const mpDiffers = (m) => !Array.isArray(m.players) || !!m.over !== MP.over || (m.turn | 0) !== MP.turn ||
+  m.players.some((q) => { const p = MP.players.find((x) => x.id === String(q.id)); return !!p && mpCount(q.cells) !== mpCount(p.cur.cells); });
 // back after a reload: ask the host (the hub says so through NET.resumed) until the state arrives
 function mpAskSync(n = 0) {
   if (MP || destroyed || !NET || n > 8) return;
-  NET.send("k", { t: "need" }, NET.isHost ? undefined : NET.hostId);
+  NET.send("k", { t: "need" }, NET.isHost ? undefined : NET.hostId);       // a reloaded host asks everybody: any peer with the game answers
   setTimeout(() => mpAskSync(n + 1), 2500);
 }
 
@@ -2234,6 +2238,7 @@ function buildDOM() {
     if (k === " " || k === "Spacebar" || k === "r" || k === "R") { e.preventDefault(); doRoll(); }
     else if (k >= "1" && k <= "5") keyHold(+k);
     else if (k === "u" || k === "U") undo();
+    else if ((k === "n" || k === "N") && !MP) newGame(false);        // solo: new game (asks once while a game is running)
   });
 }
 
@@ -2375,7 +2380,7 @@ function destroy() {
   if (root) root.remove();
 }
 
-return { destroy, go() { hubReady = true; if (NET && NET.resumed && !MP) mpAskSync(); if (menuIsOpen()) menuRender(); } };
+return { destroy, resync(to) { if (MP) mpSend(mpSyncMsg(), to); }, go() { hubReady = true; if (NET && NET.resumed && !MP) mpAskSync(); if (menuIsOpen()) menuRender(); } };
 };
 
 if (!window.__KN_HUB__) window.createKniffel();

@@ -37,7 +37,7 @@ export function shell(ctx, { title = "" } = {}) {
 
   const paint = () => {
     const s = ctx.room ? ctx.room() : null;
-    if (meta) meta.innerHTML = s ? `Raum <b>${esc(s.code)}</b> · ${s.players.length} Spieler` : "";
+    if (meta) meta.innerHTML = s ? `Raum <b>${esc(s.code)}</b> · ${s.players.length} Spieler${s.reconnecting ? ' · <b class="hk-link" role="status">Verbindung unterbrochen – verbinde neu …</b>' : ""}` : "";
     if (main) {
       const host = !!ctx.isHost;
       main.textContent = host ? "Zurück zur Lobby" : "Zur Lobby";
@@ -46,7 +46,7 @@ export function shell(ctx, { title = "" } = {}) {
   };
   main.addEventListener("click", () => (ctx.isHost ? ctx.end() : ctx.back()));
   root.querySelector('[data-act="leave"]').addEventListener("click", () => ctx.leaveRoom());
-  for (const ev of ["players", "host", "join", "leave"]) ctx.onEvent(ev, paint);
+  for (const ev of ["players", "host", "join", "leave", "reconnecting", "reconnected"]) ctx.onEvent(ev, paint);
   paint();
 
   return { body, refresh: paint };

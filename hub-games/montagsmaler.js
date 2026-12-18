@@ -843,6 +843,22 @@ export default {
     // HOST SPIELLOGIK
     // ==========================================
     let roundTimer = null;
+    let pickTimer = null;
+    let advanceTimer = null;
+    let hostActive = ctx.isHost;
+    const gone = new Set();   // Spieler, die endgültig gegangen sind
+
+    // Gegangen = Leave-Event gesehen oder nicht mehr im Raum (Sitz in der Gnadenfrist zählt noch)
+    const isGone = (id) => {
+      if (gone.has(id)) return true;
+      const room = ctx.room && ctx.room();
+      return !!(room && Array.isArray(room.players) && room.players.length && !room.players.some((q) => q.id === id));
+    };
+    const livePlayers = () => ctx.players.filter((p) => !isGone(p.id));
+    const clearHostTimers = () => {
+      for (const t of [roundTimer, pickTimer, advanceTimer]) { if (t) { clearInterval(t); clearTimeout(t); timers.delete(t); } }
+      roundTimer = pickTimer = advanceTimer = null;
+    };
 
     function hostStartGame() {
       if (!ctx.isHost) return;
@@ -858,7 +874,8 @@ export default {
     }
 
     function hostStartTurn() {
-      if (roundTimer) clearInterval(roundTimer);
+      clearHostTimers();
+      if (isGone(ctx.players[st.turnIdx]?.id)) { hostAdvanceTurn(); return; }
       st.phase = "pick";
       st.actions = [];
       st.guessedIds = [];
@@ -888,7 +905,7 @@ export default {
       broadcastFullState();
 
       // Timeout falls der Zeichner nicht wählt: nach 15s erstes Wort nehmen
-      later(() => {
+      pickTimer = later(() => {
         if (st.phase === "pick" && !st.secretWord) {
           hostWordChosen(st.wordChoices[0]);
         }
@@ -896,7 +913,8 @@ export default {
     }
 
     function hostWordChosen(word) {
-      if (!ctx.isHost || st.phase !== "pick") return;
+      if (!ctx.isHost || st.phase !== "pick" || !st.wordChoices.includes(word)) return;
+      if (pickTimer) { clearTimeout(pickTimer); timers.delete(pickTimer); pickTimer = null; }
       st.secretWord = word;
       st.phase = "drawing";
       st.timeLeft = config.duration;
@@ -936,7 +954,7 @@ export default {
         st.scores[playerId] = (st.scores[playerId] || 0) + earned;
 
         // Punkte für Zeichner: 250 / (Anzahl anderer Spieler) pro Rater
-        const otherCount = Math.max(1, ctx.players.length - 1);
+        const otherCount = Math.max(1, livePlayers().length - 1);
         const drawerEarned = Math.round(250 / otherCount);
         st.scores[st.currentDrawer] = (st.scores[st.currentDrawer] || 0) + drawerEarned;
 
@@ -951,15 +969,11 @@ export default {
           playerId,
           name: pName,
           scores: st.scores,
-          secretWord: st.secretWord,
         });
+        // das Wort sieht nur der, der es erraten hat
+        if (playerId !== me()) ctx.send("secret_word", { word: st.secretWord }, playerId);
 
-        // Haben alle anderen Spieler erraten?
-        const guessers = ctx.players.filter((p) => p.id !== st.currentDrawer);
-        if (st.guessedIds.length >= guessers.length) {
-          clearInterval(roundTimer);
-          hostEndRound("all_guessed");
-        }
+        hostCheckAllGuessed();
       } else {
         // Falsch geraten -> in Chat schreiben
         st.chat.push({
@@ -982,20 +996,33 @@ export default {
       }
     }
 
+    // alle noch anwesenden Rater haben erraten -> Runde früher beenden
+    function hostCheckAllGuessed() {
+      if (st.phase !== "drawing") return;
+      const guessers = livePlayers().filter((p) => p.id !== st.currentDrawer);
+      if (guessers.every((p) => st.guessedIds.includes(p.id))) hostEndRound("all_guessed");
+    }
+
     function hostEndRound(reason) {
       if (!ctx.isHost) return;
-      if (roundTimer) clearInterval(roundTimer);
+      if (st.phase !== "pick" && st.phase !== "drawing") return;   // nur einmal pro Runde
+      if (roundTimer) { clearInterval(roundTimer); timers.delete(roundTimer); roundTimer = null; }
+      if (pickTimer) { clearTimeout(pickTimer); timers.delete(pickTimer); pickTimer = null; }
       st.phase = "round_end";
 
       st.chat.push({
         kind: "system",
-        text: `🏁 Runde vorbei! Das gesuchte Wort war: "${st.secretWord}".`,
+        text: st.secretWord
+          ? `🏁 Runde vorbei! Das gesuchte Wort war: "${st.secretWord}".`
+          : "🏁 Runde vorbei! Der Zeichner hat das Spiel verlassen.",
       });
 
       broadcastFullState();
 
       // Nächste Runde vorbereiten
-      later(() => {
+      if (advanceTimer) { clearTimeout(advanceTimer); timers.delete(advanceTimer); }
+      advanceTimer = later(() => {
+        advanceTimer = null;
         hostAdvanceTurn();
       }, 5000);
     }
@@ -1014,14 +1041,19 @@ export default {
         }
       }
 
-      st.turnIdx++;
-      if (st.turnIdx >= ctx.players.length) {
-        st.turnIdx = 0;
-        st.roundNum++;
-        if (config.targetType === "rounds" && st.roundNum > config.targetVal) {
-          gameOver = true;
+      // Zeichner-Reihenfolge: gegangene Spieler überspringen
+      for (let n = 0; n < ctx.players.length; n++) {
+        st.turnIdx++;
+        if (st.turnIdx >= ctx.players.length) {
+          st.turnIdx = 0;
+          st.roundNum++;
+          if (config.targetType === "rounds" && st.roundNum > config.targetVal) {
+            gameOver = true;
+          }
         }
+        if (!isGone(ctx.players[st.turnIdx].id)) break;
       }
+      if (livePlayers().length < 2) gameOver = true;
 
       if (gameOver) {
         st.phase = "game_over";
@@ -1036,22 +1068,48 @@ export default {
       }
     }
 
-    function broadcastFullState() {
-      ctx.send("state_sync", {
+    // Zustand für einen bestimmten Empfänger: das Wort (und die Auswahl) nur für den Zeichner bzw. wer es schon hat
+    function stateFor(pid) {
+      const open = pid === st.currentDrawer || st.guessedIds.includes(pid) || st.phase === "round_end" || st.phase === "game_over";
+      return {
         config,
         phase: st.phase,
         scores: st.scores,
         turnIdx: st.turnIdx,
         roundNum: st.roundNum,
         currentDrawer: st.currentDrawer,
-        wordChoices: st.wordChoices,
-        secretWord: st.secretWord,
+        wordChoices: pid === st.currentDrawer ? st.wordChoices : [],
+        secretWord: open ? st.secretWord : st.secretWord.replace(/[^ ]/g, "_"),
         timeLeft: st.timeLeft,
         guessedIds: st.guessedIds,
         chat: st.chat,
         actions: st.actions,
-      });
+      };
+    }
+
+    function sendFullState(to) {
+      for (const p of ctx.players) {
+        if (p.id === me() || (to && p.id !== to)) continue;
+        ctx.send("state_sync", stateFor(p.id), p.id);
+      }
+    }
+
+    function broadcastFullState() {
+      sendFullState();
       render();
+    }
+
+    // neuer Host: das Wort der laufenden Runde kennt er nicht -> Runde des Zeichners von vorn
+    function hostTakeOver() {
+      clearHostTimers();
+      if (st.phase === "setup" || st.phase === "game_over") { broadcastFullState(); return; }
+      st.chat.push({ kind: "system", text: "🔁 Der Gastgeber hat gewechselt – die Runde startet neu." });
+      if (st.phase === "round_end") {
+        broadcastFullState();
+        advanceTimer = later(() => { advanceTimer = null; hostAdvanceTurn(); }, 3000);
+      } else {
+        hostStartTurn();
+      }
     }
 
     // ==========================================
@@ -1062,7 +1120,8 @@ export default {
       render();
     });
 
-    ctx.onMessage("state_sync", ({ data }) => {
+    ctx.onMessage("state_sync", ({ data, from }) => {
+      if (!data || from !== ctx.hostId) return;
       config = data.config;
       st.phase = data.phase;
       st.scores = data.scores;
@@ -1088,17 +1147,19 @@ export default {
     });
 
     ctx.onMessage("word_chosen", ({ data, from }) => {
-      if (ctx.isHost && from === st.currentDrawer) {
+      if (ctx.isHost && from === st.currentDrawer && data) {
         hostWordChosen(data.word);
       }
     });
 
-    ctx.onMessage("draw", ({ data }) => {
+    ctx.onMessage("draw", ({ data, from }) => {
+      if (!data || from !== st.currentDrawer) return;
       st.actions.push(data);
       renderAction(data);
     });
 
-    ctx.onMessage("draw_stream", ({ data }) => {
+    ctx.onMessage("draw_stream", ({ data, from }) => {
+      if (!data || from !== st.currentDrawer) return;
       const c = data.tool === "eraser" ? BG_COLOR : data.color;
       const r = Math.max(1, Math.round(data.size / 2));
       const pts = data.points;
@@ -1109,7 +1170,8 @@ export default {
       }
     });
 
-    ctx.onMessage("undo", () => {
+    ctx.onMessage("undo", ({ from }) => {
+      if (from !== st.currentDrawer) return;
       if (st.actions.length > 0) {
         st.actions.pop();
         replayAllActions();
@@ -1117,8 +1179,8 @@ export default {
     });
 
     ctx.onMessage("guess", ({ data, from }) => {
-      if (ctx.isHost) {
-        hostProcessGuess(from, data.text);
+      if (ctx.isHost && data && typeof data.text === "string") {
+        hostProcessGuess(from, data.text.slice(0, 80));
       }
     });
 
@@ -1127,12 +1189,15 @@ export default {
       renderGameUI();
     });
 
+    ctx.onMessage("secret_word", ({ data, from }) => {
+      if (from !== ctx.hostId || !data || typeof data.word !== "string") return;
+      st.secretWord = data.word;
+      renderGameUI();
+    });
+
     ctx.onMessage("guess_correct", ({ data }) => {
-      st.guessedIds.push(data.playerId);
+      if (!st.guessedIds.includes(data.playerId)) st.guessedIds.push(data.playerId);
       st.scores = data.scores;
-      if (data.playerId === me()) {
-        st.secretWord = data.secretWord;
-      }
       st.chat.push({
         kind: "correct",
         name: data.name,
@@ -1146,6 +1211,7 @@ export default {
     });
 
     ctx.onEvent("join", (p) => {
+      gone.delete(p.id);
       if (st.scores[p.id] == null) st.scores[p.id] = 0;
       if (ctx.isHost) {
         broadcastFullState();
@@ -1154,18 +1220,25 @@ export default {
     });
 
     ctx.onEvent("leave", (p) => {
+      gone.add(p.id);
       if (ctx.isHost) {
         if (st.currentDrawer === p.id) {
           hostEndRound("drawer_left");
+        } else {
+          hostCheckAllGuessed();
         }
         broadcastFullState();
       }
       render();
     });
 
-    ctx.onEvent("host", () => {
-      // Neuer Host übernimmt
+    ctx.onEvent("host", ({ you } = {}) => {
+      // Neuer Host übernimmt: Timer der laufenden Runde neu aufsetzen
       kit.refresh();
+      const nowHost = !!(you ?? ctx.isHost);
+      if (nowHost && !hostActive) hostTakeOver();
+      else if (!nowHost) clearHostTimers();
+      hostActive = nowHost;
       render();
     });
 
@@ -1174,6 +1247,11 @@ export default {
     return {
       go() {
         render();
+      },
+      // Host: Gast ist (wieder) dabei -> vollständiger Zustand inkl. Zeichnung; ohne Ziel an alle
+      resync(to) {
+        if (!ctx.isHost) return;
+        sendFullState(to);
       },
       destroy() {
         for (const t of timers) {

@@ -105,13 +105,14 @@ let pickups = [];                // { c, r, t, taken, by }
 let borderPts = [];              // wobbly sheet border, field-local
 let painters = [];
 let meIdx = 0;
-let best = 0, newBest = false;
+let bests = {}, newBest = false;  // best % per preset and orientation: "75l", "75p", "45l" …
 let overScores = null;           // final ranking shown on the result card
 let overFrame = 0, mpEnded = false;
 let lastPosSend = 0, pressing = false;
 let builtPortrait = null;
 let soundOn = true;
 let L = null;                    // stage layout, see layout()
+let helloAt = 0;                 // hub: last "hello" a waiting guest sent
 let lobbyAt = 0;                 // hub: when the game mounted (seed rescue timer)
 let noteMsg = "", noteAt = 0;    // hub has no #note element: canvas notes (see note())
 
@@ -124,12 +125,16 @@ function note(msg) {
 
 // ---- persistence ----
 
-function saveState() { saveSettings("kritzel_state", { secs, sound: soundOn, best }); }
+const bestKey = () => secs + (builtPortrait ? "p" : "l");
+const bestNow = () => bests[bestKey()] || 0;
+function saveState() { saveSettings("kritzel_state", { secs, sound: soundOn, bests }); }
 function loadState() {
   const d = loadSettings("kritzel_state");
   if ([45, 75, 120].includes(d.secs)) secs = d.secs;
   if (typeof d.sound === "boolean") soundOn = d.sound;
-  if (typeof d.best === "number" && d.best >= 0 && d.best <= 100) best = Math.round(d.best);
+  const ok = (v) => typeof v === "number" && v >= 0 && v <= 100;
+  if (d.bests && typeof d.bests === "object") { for (const k in d.bests) if (/^\d+[pl]$/.test(k) && ok(d.bests[k])) bests[k] = Math.round(d.bests[k]); }
+  else if (ok(d.best)) { bests["75l"] = bests["75p"] = Math.round(d.best); }   // old single value: it belonged to the standard preset
 }
 
 // ---- multiplayer wiring (window.Multiplayer on the page, hub ctx adapter in the hub) ----
@@ -178,7 +183,14 @@ function wireNet() {
   MP.onMessage("rpos", (m) => { if (!MP.isHost && m.data) onNetPos(m.data.id, m.data.d); });
   MP.onMessage("rpick", (m) => { if (!MP.isHost && m.data) onNetPick(m.data.id, m.data.d); });
   MP.onMessage("over", (m) => onNetOver(m.data));
-  MP.onMessage("seed", (m) => { if (HUB() && m.data) beginWith(Number(m.data.seed) || ((Math.random() * 1e9) | 0), Number(m.data.secs)); });
+  MP.onMessage("seed", (m) => {
+    if (!HUB() || !m.data) return;
+    const sd = Number(m.data.seed) || ((Math.random() * 1e9) | 0);
+    if (sd === seed && phase !== "lobby" && grid) return;      // already on this sheet (a re-sent seed must not restart the round)
+    beginWith(sd, Number(m.data.secs), Number(m.data.t) || 0);
+  });
+  MP.onMessage("hello", (m) => { if (HUB() && MP.isHost) hubSyncTo(m.from); });   // a late or resumed guest asks for the round
+  MP.on("join", (p) => { const q = painters.find((x) => x.id === p.id); if (q) q.alive = true; });   // returning seat paints again
   MP.on("leave", (p) => onPlayerGone(p.id, p.name));
   MP.on("host", (h) => { if (h.you) note("Du bist jetzt der Host."); });
   MP.on("join", (p) => { if (!HUB() && p.you && phase !== "over") note("Im Raum " + (MP.state ? MP.state.code : "") + " — der Host startet die Runde."); });
@@ -196,10 +208,18 @@ function onStart(ev) {
 }
 
 // (re)start a round on a fresh seed; newSecs keeps every client on the same clock
-function beginWith(s, newSecs) {
+function beginWith(s, newSecs, t) {
   if ([45, 75, 120].includes(newSecs)) secs = newSecs;
   seed = s;
   startRound();
+  if (t > 0) { cd = 0; phase = "run"; simT = Math.min(t, secs); }   // joined a running round: continue at the host's clock (painted cells start empty)
+}
+
+// hub host: bring one guest (or everybody) onto the current round: seed, length, clock, and the result if it is over
+function hubSyncTo(to) {
+  if (!HUB() || !MP.isHost || phase === "lobby") return;
+  MP.send("seed", { seed, secs, t: phase === "run" ? simT : phase === "over" ? secs : 0 }, to);
+  if (phase === "over" && overScores) MP.send("over", { scores: overScores.map((s) => ({ id: painters[s.idx].id, n: s.n })) }, to);
 }
 
 function makePainter(idx, id, name, you) {
@@ -672,8 +692,8 @@ function endOfClock() {
 
 function finishSolo() {
   const pctv = pct();
-  newBest = pctv > best;
-  if (newBest) { best = pctv; saveState(); celebrate(1); }
+  newBest = pctv > bestNow();
+  if (newBest) { bests[bestKey()] = pctv; saveState(); celebrate(1); }
   overScores = null;
   finish(null);
 }
@@ -1131,7 +1151,7 @@ function drawResult() {
       fill(...INK, 150);
       textStyle(NORMAL);
       textSize(14);
-      text("Rekord: " + best + " %  ·  „Nochmal“ für eine neue Runde", x + wC / 2, y + 124);
+      text("Rekord: " + bestNow() + " %  ·  „Nochmal“ für eine neue Runde", x + wC / 2, y + 124);
     }
   } else {
     const win = rows[0];
@@ -1250,6 +1270,12 @@ function draw() {
     beginWith(s);
   }
 
+  // hub guest still waiting for the round (seed lost, or back after a drop): ask the host again
+  if (phase === "lobby" && HUB() && !MP.isHost && performance.now() - lobbyAt > 1200 && performance.now() - helloAt > 1200) {
+    helloAt = performance.now();
+    MP.send("hello", null, MP.state && MP.state.hostId);
+  }
+
   // clock
   if (phase === "countdown") {
     cd -= dt;
@@ -1260,7 +1286,7 @@ function draw() {
     simT += dt;
     if (simT >= secs) endOfClock();
     // guest fallback if the host vanished right at the end
-    if (mode === "mp" && MP && MP.connected && !MP.isHost && simT > secs + 2.5) finish(localScores());
+    if (mode === "mp" && MP && MP.connected && !MP.isHost && simT > secs + 6) finish(localScores());
   }
 
   // simulation
@@ -1544,6 +1570,10 @@ window.__kritzelHubInit = function () {
 
 window.__kritzelHubGo = function () {
   if (!HUB()) return;
+  if (window.__KR_RESUMED__) {           // (re)mounted into a round that is already running: never reseed, ask the host instead
+    if (!MP.isHost) { helloAt = performance.now(); MP.send("hello", null, MP.state && MP.state.hostId); }
+    return;
+  }
   if (MP.isHost) {
     const s = (Math.random() * 1e9) | 0;
     MP.send("seed", { seed: s, secs });
@@ -1552,11 +1582,14 @@ window.__kritzelHubGo = function () {
   // guests begin when the host's "seed" message arrives (see wireNet)
 };
 
+window.__kritzelHubResync = function (to) { hubSyncTo(to); };
+
 window.__kritzelHubDestroy = function () {
   if (window.__KR_P5__) { try { window.__KR_P5__.remove(); } catch (e) { /* already gone */ } window.__KR_P5__ = null; }
   window.__KR_NET__ = null;
   window.__KR_ROOT__ = null;
   window.__KR_PLAYERS__ = null;
+  window.__KR_RESUMED__ = false;
   MP = window.Multiplayer;
   painters = [];
   grid = null;

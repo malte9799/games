@@ -4,22 +4,32 @@
 const AI_APPS = ["Claude", "Codex", "ChatGPT", "Cursor", "Gemini"];
 
 function buildHome(grid) {
-  let rotTimer = 0;
-  // the app name on the "add" card cycles through AI_APPS; all names share one grid cell, so the slot is as wide as the widest
-  function startRotator(rot) {
-    clearInterval(rotTimer);
-    if (!rot || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  // ---- app-name rotator on the "add" card ----
+  // the app name cycles through AI_APPS; all names share one grid cell, so the slot is as wide as the widest.
+  // It runs only while the page is visible.
+  const ROT_MS = 2200;
+  let rot = null, rotIdx = 0, rotTimer = 0;
+  function rotTick() {
+    if (!rot || !rot.isConnected) { stopRotator(); return; }
     const words = [...rot.children];
-    let i = 0;
-    rotTimer = setInterval(() => {
-      if (!rot.isConnected) { clearInterval(rotTimer); return; }
-      const prev = words[i];
-      i = (i + 1) % words.length;
-      prev.classList.remove("on"); prev.classList.add("out");
-      words[i].classList.remove("out"); words[i].classList.add("on");
-      setTimeout(() => prev.classList.remove("out"), 450);
-    }, 2200);
+    const prev = words[rotIdx];
+    rotIdx = (rotIdx + 1) % words.length;
+    prev.classList.remove("on"); prev.classList.add("out");
+    words[rotIdx].classList.remove("out"); words[rotIdx].classList.add("on");
+    setTimeout(() => prev.classList.remove("out"), 450);
   }
+  function stopRotator() { clearInterval(rotTimer); rotTimer = 0; }
+  function runRotator() {
+    if (rot && !rotTimer && !document.hidden) rotTimer = setInterval(rotTick, ROT_MS);
+  }
+  document.addEventListener("visibilitychange", () => (document.hidden ? stopRotator() : runRotator()));
+  function startRotator(el) {
+    stopRotator();
+    rot = el && !matchMedia("(prefers-reduced-motion: reduce)").matches ? el : null;
+    rotIdx = 0;
+    runRotator();
+  }
+
   let stars = loadStarSet();
 
   function loadStarSet() {
@@ -30,13 +40,16 @@ function buildHome(grid) {
   }
 
   let sketches = [];
+  let cardEls = new Map();   // game id -> card element; starring moves these nodes instead of rebuilding
+  let addCard = null;
+  let previewIO = null;      // lazy previews: a p5 preview is created when its card nears the viewport
   const revealed = new Set(); // cards already shown don't animate again on a rebuild
 
   // scroll reveal: cards get .in as they enter the viewport (each design tunes the
   // motion in themes.css); the class is dropped afterwards so hover transitions are normal
   const revealer = "IntersectionObserver" in window
     ? new IntersectionObserver((entries) => entries.forEach((e) => {
-        if (e.isIntersecting) { 
+        if (e.isIntersecting) {
           const el = e.target;
           el.classList.add("in");
           revealed.add(el.dataset.id);
@@ -46,36 +59,75 @@ function buildHome(grid) {
       }), { threshold: 0.12, rootMargin: "0px 0px -6% 0px" })
     : null;
 
-  function buildCards() {
-    sketches.forEach((sk) => sk.remove());
-    sketches = [];
-    grid.innerHTML = "";
-    const sorted = [...GAMES].sort((a, b) => {
+  // starred games first; GAMES order within each group
+  function sortedGames() {
+    return [...GAMES].sort((a, b) => {
       const as = stars.has(a.id) ? 0 : 1;
       const bs = stars.has(b.id) ? 0 : 1;
       return as - bs;
     });
+  }
 
-    sorted.forEach((game, idx) => {
-      const a = document.createElement("a");
-      a.className = "card" + (revealer && !revealed.has(game.id) ? " reveal" : "");
-      a.style.setProperty("--i", idx % 3);
-      a.href = game.id + "/";
-      a.dataset.id = game.id;
-      a.innerHTML = `
-        <div class="preview"></div>
-        <div class="card-text">
-          <div class="card-title">${game.title}</div>
-          <div class="card-desc">${game.desc}</div>
-        </div>
-        <button class="star-btn${stars.has(game.id) ? " starred" : ""}" title="${stars.has(game.id) ? "Unstar game" : "Star game"}" aria-label="${stars.has(game.id) ? "Unstar" : "Star"} ${game.title}" aria-pressed="${stars.has(game.id) ? "true" : "false"}">
+  function paintStar(btn, game) {
+    const on = stars.has(game.id);
+    btn.className = "star-btn" + (on ? " starred" : "");
+    btn.title = on ? "Unstar game" : "Star game";
+    btn.setAttribute("aria-label", `${on ? "Unstar" : "Star"} ${game.title}`);
+    btn.setAttribute("aria-pressed", on ? "true" : "false");
+  }
+
+  // moves the existing card nodes into the sorted order; no preview is recreated
+  function applyOrder() {
+    sortedGames().forEach((game, idx) => {
+      const el = cardEls.get(game.id);
+      if (!el) return;
+      el.style.setProperty("--i", idx % 3);
+      grid.appendChild(el);
+    });
+    if (addCard) grid.appendChild(addCard);
+  }
+
+  function buildCards() {
+    sketches.forEach((sk) => sk.remove());
+    sketches = [];
+    if (previewIO) previewIO.disconnect();
+    const pending = new Map(); // preview holder -> function that creates its p5 sketch
+    previewIO = "IntersectionObserver" in window
+      ? new IntersectionObserver((entries) => entries.forEach((e) => {
+          if (!e.isIntersecting) return;
+          const make = pending.get(e.target);
+          previewIO.unobserve(e.target);
+          pending.delete(e.target);
+          if (make) make();
+        }), { rootMargin: "200px" })
+      : null;
+    grid.innerHTML = "";
+    cardEls = new Map();
+    addCard = null;
+
+    sortedGames().forEach((game, idx) => {
+      // the card is a div; its link covers preview and text, and the star button is a sibling (not inside <a>)
+      const card = document.createElement("div");
+      card.className = "card" + (revealer && !revealed.has(game.id) ? " reveal" : "");
+      card.style.setProperty("--i", idx % 3);
+      card.dataset.id = game.id;
+      card.innerHTML = `
+        <a class="card-link" href="${game.id}/" style="display:flex;flex-direction:column;flex:1 1 auto;color:inherit;text-decoration:none">
+          <div class="preview"></div>
+          <div class="card-text">
+            <div class="card-title">${game.title}</div>
+            <div class="card-desc">${game.desc}</div>
+          </div>
+        </a>
+        <button class="star-btn" type="button">
           <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" class="star-icon">
             <polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"></polygon>
           </svg>
         </button>
       `;
 
-      const starBtn = a.querySelector(".star-btn");
+      const starBtn = card.querySelector(".star-btn");
+      paintStar(starBtn, game);
       starBtn.addEventListener("click", e => {
         e.preventDefault();
         e.stopPropagation();
@@ -86,28 +138,32 @@ function buildHome(grid) {
           stars.add(game.id);
         }
         saveStarSet(stars);
-        buildCards();
-        if (wasStarFocused) {
-          const newStarBtn = grid.querySelector(`.card[data-id="${game.id}"] .star-btn`);
-          if (newStarBtn) newStarBtn.focus();
-        }
+        paintStar(starBtn, game);
+        applyOrder();
+        if (wasStarFocused) starBtn.focus(); // moving a node drops focus
       });
 
-      grid.appendChild(a);
-      if (revealer && !revealed.has(game.id)) revealer.observe(a);
+      cardEls.set(game.id, card);
+      grid.appendChild(card);
+      if (revealer && !revealed.has(game.id)) revealer.observe(card);
 
-      // inject p5 canvas as preview
-      const holder = a.querySelector(".preview");
-      sketches.push(new p5(function(p) {
-        p.setup = function() {
-          const cnv = p.createCanvas(600, 360);
-          cnv.parent(holder);
-          p.noLoop();
-          themeSketch(p);
-          game.preview(p, 600, 360);
-        };
-      }));
-      designCard(a, game, idx);   // design-specific decoration (designs/<id>.js)
+      // p5 preview: created at once without IntersectionObserver, otherwise when the card nears the viewport
+      const holder = card.querySelector(".preview");
+      const makePreview = () => {
+        sketches.push(new p5(function(p) {
+          p.setup = function() {
+            const cnv = p.createCanvas(600, 360);
+            p.pixelDensity(Math.min(2, window.devicePixelRatio || 1)); // cap memory on 3x phones
+            cnv.parent(holder);
+            p.noLoop();
+            themeSketch(p);
+            game.preview(p, 600, 360);
+          };
+        }));
+      };
+      if (previewIO) { pending.set(holder, makePreview); previewIO.observe(holder); }
+      else makePreview();
+      designCard(card, game, idx);   // design-specific decoration (designs/<id>.js)
     });
 
     // last card: "Eigenes Spiel hinzufügen" → modal with a ready-made prompt (hub-custom.js)
@@ -123,6 +179,7 @@ function buildHome(grid) {
         <div class="card-desc">Baue mit <span class="rot" aria-hidden="true">${AI_APPS.map((n, i) => `<span${i ? "" : ' class="on"'}>${n}</span>`).join("")}</span><span class="sr-only">Claude</span> ein neues Spiel für die Sammlung</div>
       </div>`;
     add.addEventListener("click", openCustomGame);
+    addCard = add;
     startRotator(add.querySelector(".rot"));
     grid.appendChild(add);
   }

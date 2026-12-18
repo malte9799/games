@@ -110,6 +110,7 @@ export async function createPiste(env) {
     return list;
   }
   const botGear = (i) => ((course.seed + i * 7) % 3 === 0 ? "board" : "ski");
+  const rejoined = new Set();                // seats that came back after a drop: no longer "left"
   function buildRiders() {
     disposeModels();
     const list = riderList(), total = list.length;
@@ -129,7 +130,7 @@ export async function createPiste(env) {
       } else {
         const o = oldRem.get(p.id);
         const r = mkRemote(p, s, gear);
-        if (o && o.left) r.left = true;
+        if (o && o.left && !rejoined.has(p.id)) r.left = true;
         r.model = world.makeRider(colorOf(p.idx), gear, p.bot ? p.name + " (Bot)" : p.name);
         if (r.left) r.model.root.visible = false;
         rem.set(p.id, r);
@@ -298,7 +299,7 @@ export async function createPiste(env) {
   function beginRace(m) {
     if (destroyed) return;
     sel.slope = clamp(m.s | 0, 0, SLOPES.length); sel.rseed = m.r >>> 0;
-    rid = m.id;
+    rid = m.id; lastBegin = { s: m.s, r: m.r, id: m.id, bots: m.bots };
     botCount = clamp(m.bots | 0, 0, MAX_RIDERS);
     loadWorld(); buildRiders();
     finished = false; finT = 0; firstFinAt = 0; resultShown = false; recordNew = false; time = 0;
@@ -314,8 +315,12 @@ export async function createPiste(env) {
     $(".pj-pos").style.display = solo ? "none" : "";
     msgEl.classList.remove("on");
     buildProgress();
+    if (m.e > 0) {                           // joined a running race (reconnect): no countdown, continue at the race clock
+      cd = 0; phase = "race"; raceT = +m.e || 0; center.innerHTML = "";
+    }
   }
-  let cdShown = 4;
+  let cdShown = 4, lastBegin = null;
+  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
   function countdownTick() {
     const n = Math.ceil(cd - 0.4);
     if (cd > 0.4 && n !== cdShown && n >= 1 && n <= 3) { cdShown = n; center.innerHTML = `<div class="pj-count">${n}</div>`; }
@@ -368,8 +373,16 @@ export async function createPiste(env) {
       const r = rem.get(id); if (!r) return;
       r.finT = +data.t || 0; results.set(id, r.finT); if (!firstFinAt) firstFinAt = performance.now();
     }));
-    offs.push(net.onEvent("leave", (p) => { const r = p && rem.get(p.id); if (r) { r.left = true; if (r.model) r.model.root.visible = false; } }));
+    offs.push(net.onEvent("leave", (p) => { rejoined.delete(p && p.id); const r = p && rem.get(p.id); if (r) { r.left = true; if (r.model) r.model.root.visible = false; } }));
     offs.push(net.onEvent("host", () => {
+      if (!isHost() && bots.length) {          // the old host came back as a guest: the new host drives the bots now
+        for (const b of bots) {
+          const r = mkRemote({ id: b.id, idx: b.idx, name: b.name, bot: true }, { x: b.k.x, z: b.k.z }, b.gear);
+          r.y = b.k.y; r.ty = b.k.y; r.yaw = r.tyaw = b.k.yaw || 0; r.model = b.model; r.finT = b.fin;
+          rem.set(b.id, r);
+        }
+        bots = [];
+      }
       // neuer Host: Bots aus ihrer letzten Lage weiterrechnen
       if (isHost() && (phase === "race" || phase === "countdown" || phase === "done")) {
         for (const r of [...rem.values()]) {
@@ -387,7 +400,13 @@ export async function createPiste(env) {
     offs.push(net.onMessage("sb", ({ data, from }) => { if (!world || !data || phase === "menu") return; const x = +data.x, z = +data.z; if (Number.isFinite(x) && Number.isFinite(z)) addSnowball(String(data.id), x, z, String(data.t || ""), String(data.o || from)); }));
     offs.push(net.onMessage("hit", ({ data }) => { if (Array.isArray(data)) removeItem(String(data[0]), true); }));
     // wer neu in den Raum kommt, soll unser Sportgerät kennen
-    offs.push(net.onEvent("join", () => net.send("gear", { g: myGear })));
+    offs.push(net.onEvent("join", (p) => {
+      net.send("gear", { g: myGear });
+      if (!p || p.id === meId) return;
+      rejoined.add(p.id);
+      const r = rem.get(p.id); if (r) { r.left = false; if (r.model) r.model.root.visible = true; }
+      sendBegin(p.id); if (isHost() && phase === "menu") pushSel();   // the host brings the returning seat into the race
+    }));
   }
 
   // ---------- Partikel ----------
@@ -763,6 +782,7 @@ export async function createPiste(env) {
 
   return {
     go() { if (net) { net.send("gear", { g: myGear }); if (isHost()) pushSel(); } },
+    resync(to) { sendBegin(to); if (phase === "menu") pushSel(); },
     menu() { if (isHost()) { net && net.send("menu", {}); showMenu(); } },
     destroy() {
       destroyed = true; cancelAnimationFrame(raf);

@@ -40,6 +40,8 @@ function clean(d, ids) {
   const reason = r && REASONS.includes(r.reason) ? r.reason : null;
   return {
     rev: Number.isInteger(d.rev) && d.rev >= 0 ? d.rev : 0,
+    epoch: Number.isInteger(d.epoch) && d.epoch >= 0 ? d.epoch : 0,      // raised by every new host, so its state beats a higher rev of the old one
+    keys: Array.isArray(d.keys) ? d.keys.filter((k) => typeof k === "string").slice(-100).map((k) => k.slice(0, 120)) : [],
     round: Number.isInteger(d.round) && d.round >= 1 ? d.round : 1,
     variant,
     seats,
@@ -121,6 +123,8 @@ export default {
       const other = ids.find((id) => id !== host) || null;
       return {
         rev: 1,
+        epoch: 0,
+        keys: [],
         round: 1,
         variant: "german",
         seats: [host, other],
@@ -137,7 +141,8 @@ export default {
       const grew = !!before && next.sans.length > before.sans.length;
       st = next;
       cur = E.parseFen(st.fen);
-      keys = [E.positionKey(cur)];
+      const pk = E.positionKey(cur);                                   // keep the repetition history across reload / host change
+      keys = st.keys.length && st.keys[st.keys.length - 1] === pk ? st.keys.slice() : [pk];
       animateNext = grew && st.last ? st.last : null;
       if (before && next.round !== before.round) seenSans = null;
       render();
@@ -146,6 +151,7 @@ export default {
     function push() {
       if (!st || !ctx.isHost) return;
       if (cur) st.fen = E.toFen(cur);
+      st.keys = keys.slice(-100);
       ctx.send("state", st);
       render();
     }
@@ -464,7 +470,7 @@ export default {
     ctx.onMessage("state", ({ data, from }) => {
       if (from === ctx.hostId) {
         const n = clean(data, seen);
-        if (n && (!st || n.rev >= st.rev)) adopt(n);
+        if (n && (!st || n.epoch > st.epoch || (n.epoch === st.epoch && n.rev >= st.rev))) adopt(n);
         return;
       }
       if (ctx.isHost && !st) {
@@ -491,13 +497,17 @@ export default {
       if (ctx.isHost) push(); else render();
     });
     ctx.onEvent("host", ({ you }) => {
-      if (you) { push(); }
+      if (you) { if (st) st.epoch = (st.epoch | 0) + 1; push(); }
     });
 
     // ---- start ----
 
     function go() {
       if (ctx.isHost) {
+        if (!st && ctx.resumed && ctx.cachedState) {       // reloaded host: carry on with the last state it sent
+          const n = clean(ctx.cachedState(), seen);
+          if (n) adopt(n);
+        }
         if (st) { push(); return; }
         ctx.send("restore");
         restoreTimer = setTimeout(() => {
@@ -516,6 +526,13 @@ export default {
 
     return {
       go,
+      resync(to) {                                         // current snapshot to the one who came back (everybody if to is undefined)
+        if (!st) return;
+        if (to === undefined) { push(); return; }
+        if (cur) st.fen = E.toFen(cur);
+        st.keys = keys.slice(-100);
+        ctx.send("state", st, to);
+      },
       destroy() {
         clearTimeout(restoreTimer);
         clearTimeout(resignTimer);

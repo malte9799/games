@@ -30,6 +30,7 @@ export default {
     }
     return {
       go() { game.go(); },
+      resync(to) { game.resync(to); },
       destroy() { game.destroy(); },
     };
   },

@@ -36,6 +36,6 @@ export default {
         leave: () => window.Multiplayer.leave(),
       },
     });
-    return { go: () => game.go(), destroy: () => game.destroy() };
+    return { go: () => game.go(), resync: (to) => game.resync && game.resync(to), destroy: () => game.destroy() };
   },
 };

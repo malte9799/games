@@ -736,7 +736,7 @@ window.createBattleship = (env = {}) => {
   function finish(win, text) {
     S.phase = "over"; S.busy = false; S.stats.t1 = Date.now(); S.over = { win, text, again: !S.foeGone };
     boardFoe.reticle(null); S.aim = null;
-    if (win) { snd.win(); confetti(); } else snd.lose();
+    if (win) { snd.win(); confetti(); if (!HUB && typeof celebrate === "function") celebrate(1); } else snd.lose();
     // übrige Schiffe des Verlierers aufdecken
     revealFoe(HUB ? S.reveal || [] : S.foeShips.map(pub));
     if (HUB && win) net("reveal", { fleet: S.mine.map(pub) });      // der Verlierer sieht jetzt auch meine Flotte
@@ -821,6 +821,7 @@ window.createBattleship = (env = {}) => {
   const onKey = (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || (e.target.closest && e.target.closest("input,textarea,select"))) return;
     const k = e.key;
+    if (!HUB && (k === "n" || k === "N")) { if (S.phase !== "battle" || confirm("Aktuelles Spiel abbrechen?")) { e.preventDefault(); S.round++; enterSetup(); } return; }
     if ((k === "h" || k === "H") && S.phase !== "over") { S.hide = !S.hide; lsSet("bs-hide", S.hide ? "1" : "0"); applyHide(); return; }
     if (S.phase === "setup" && !S.myReady) {
       if (k === "r" || k === "R") { e.preventDefault(); rotateSel(); }
@@ -1121,7 +1122,7 @@ if (!window.__BATTLESHIP_HUB__ && typeof initGame === "function") {
       title: "So funktioniert’s",
       text: [
         "Stelle deine fünf Schiffe per Drag &amp; Drop auf (Klick, <b>R</b> oder Rechtsklick dreht, Schiffe dürfen sich nicht berühren). Dann wird abwechselnd gefeuert – wer zuerst alle gegnerischen Schiffe versenkt, gewinnt.",
-        "Zielen mit der Maus oder den Pfeiltasten, <b>Enter</b> feuert. Am Handy: erst antippen, dann „Feuer!“. Gegen den Computer gibt es drei Stufen; im Hub spielst du zu zweit.",
+        "Zielen mit der Maus oder den Pfeiltasten, <b>Enter</b> feuert, <b>N</b> neues Spiel, <b>H</b> Flotte verbergen. Am Handy: erst antippen, dann „Feuer!“. Gegen den Computer gibt es drei Stufen; im Hub spielst du zu zweit.",
       ],
     },
   });

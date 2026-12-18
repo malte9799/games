@@ -41,7 +41,7 @@ const hl = (word, prompt) => {
 const wsize = (w) => (w.length > 10 ? Math.max(0.55, 10 / w.length).toFixed(2) : "1");
 const setW = (el, text, prompt) => { el.innerHTML = hl(text, prompt); el.style.setProperty("--wf", wsize(text)); };
 
-const REASONS = { prompt: "Enthält die Buchstaben nicht", dict: "Nicht im Wörterbuch", used: "Schon benutzt" };
+const REASONS = { prompt: "Enthält die Buchstaben nicht", net: "Keine Verbindung", dict: "Nicht im Wörterbuch", used: "Schon benutzt" };
 const PHASES = ["setup", "play", "boom", "over"];
 
 function cleanState(d, ids) {
@@ -333,7 +333,7 @@ export default {
       const w = input.value.trim().toLowerCase();
       if (!w) return;
       if (!w.includes(st.prompt)) return onBad(me(), "prompt");
-      if (ctx.isHost) submit(me(), w); else ctx.send("word", w, ctx.hostId);
+      if (ctx.isHost) submit(me(), w); else if (ctx.send("word", w, ctx.hostId) === false) onBad(me(), "net");
     });
     ui.addEventListener("click", (e) => {
       const l = e.target.closest("[data-lang]");
@@ -372,10 +372,16 @@ export default {
     });
     ctx.onEvent("host", ({ you }) => { if (you) { armed = false; repair(); } });
 
+    let resumedHost = false;
+    if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the round, re-arm the fuse in go()
+      const c = cleanState(ctx.cachedState(), ids);
+      if (c) { st = c; bombT0 = Date.now() - st.age; resumedHost = true; }
+    }
     ensureDict();
     render();
     return {
-      go() { render(); },
+      go() { if (resumedHost && ctx.isHost) { armed = false; repair(); } else render(); },
+      resync() { if (ctx.isHost) push(); },
       destroy() {
         cancelAnimationFrame(raf); window.removeEventListener("resize", renderSeats); if (ro) ro.disconnect();
         for (const t of timers) clearTimeout(t); timers.clear();

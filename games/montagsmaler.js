@@ -39,11 +39,32 @@ function pickWord() {
   setStatus(`Zeichne: „${currentWord}“`, null);
 }
 
-function resetSoloCanvas() {
+function wipeCanvas() {
   if (!cctx) return;
   cctx.fillStyle = BG_COLOR;
   cctx.fillRect(0, 0, CANVAS_W, CANVAS_H);
+}
+
+function resetSoloCanvas() {
+  wipeCanvas();
   actions = [];
+}
+
+// "Löschen": asks first (second click within 3 s), and is recorded as an action so "Rückgängig" restores the drawing
+let clearArmedUntil = 0;
+function clearDrawing() {
+  if (!actions.length) { flashNote("Die Zeichenfläche ist schon leer."); return; }
+  const btn = document.getElementById("btn-clear");
+  if (Date.now() > clearArmedUntil) {
+    clearArmedUntil = Date.now() + 3000;
+    flashNote("Wirklich alles löschen? Nochmal „Löschen“ klicken (Rückgängig holt es zurück).");
+    if (btn) { btn.textContent = "Wirklich löschen?"; setTimeout(() => { btn.textContent = "Löschen"; }, 3000); }
+    return;
+  }
+  clearArmedUntil = 0;
+  if (btn) btn.textContent = "Löschen";
+  actions.push({ type: "clear" });
+  wipeCanvas();
 }
 
 function floodFill(startX, startY, fillColorHex) {
@@ -187,7 +208,7 @@ function drawCrispCapsule(ctx, x0, y0, x1, y1, r, c) {
 function renderAction(act) {
   if (!cctx || !act) return;
   if (act.type === "clear") {
-    resetSoloCanvas();
+    wipeCanvas();
   } else if (act.type === "fill") {
     floodFill(act.x, act.y, act.color);
   } else if (act.type === "stroke" && act.points && act.points.length > 0) {
@@ -255,7 +276,7 @@ initGame({
   buttons: [
     { id: "btn-word", label: "Neues Wort", primary: true, onClick: () => pickWord() },
     { id: "btn-undo", label: "Rückgängig", onClick: () => { actions.pop(); replayAll(); } },
-    { id: "btn-clear", label: "Löschen", onClick: () => resetSoloCanvas() },
+    { id: "btn-clear", label: "Löschen", onClick: () => clearDrawing() },
     { id: "btn-save", label: "Bild speichern", onClick: () => saveDrawingPNG() },
   ],
   sliders: [],

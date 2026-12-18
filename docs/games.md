@@ -305,6 +305,21 @@ player ids stay the same. A player who is still listed (or who had a seat in a r
 in; if nobody answers within 8 s, the room is opened again under the same code with you as host. The
 `start` event gets `resumed: true` when a running game is picked up this way. `player.id` is the seat
 token, not the connection id, so it is stable across reloads.
+**Reconnect:** an unexpected socket drop (network change, sleep, relay restart; also found by a heartbeat that
+pings itself through the relay every 10 s of silence) does not end the room. The client re-dials with the same seat
+token (same `player.id`), backs off for about 60 s and then re-syncs. In a running game the others wait 8 s (`HOST_WAIT`)
+for a host that dropped before they elect a new one, so a short blip keeps the host and the round; a host that comes back
+after an election always yields to the new host and returns as a guest. Events: `reconnecting { attempt }`, `reconnected { wasHost, isHost }`,
+`lost` (gave up; the seat is kept, `Multiplayer.reconnect()` / the "Neu verbinden" button retries). `Multiplayer.reconnecting`
+is true while it runs, `connected` is false. In a running game a dropped seat is kept for 20 s (no `leave`); a seat
+that was dropped and comes back produces a `join` event. Hub games: guests and an ex-host are remounted with
+`ctx.resumed === true`; a host that stayed host is not. `ctx.cachedState()` returns the last `"state"` this client sent or
+received, `ctx.connected` is false while reconnecting (`ctx.send` then returns `false`). The object returned by `mount()` may
+have a host-side `resync(playerId)`: the hub calls it when a guest remounted resumed (via its `hub:resync` request) and
+`resync(undefined)` when the host itself reconnected and stayed host. It must resend the public state and that player's
+private data via `ctx.send(type, data, to)`, and be idempotent. Testing: `Multiplayer._debugDrop()` closes the socket,
+`Multiplayer._debugSilent(ms)` ignores incoming frames (half-open socket).
+
 | `on(event, fn)` → `off()` | subscribe to an event (`"*"` gets `(event, data)` for all), `onMessage(type, fn)` is shorthand for `"message:<type>"` |
 | `setGame(id, { min, max })` | host: choose the game the room plays next (everybody gets a `game` event, the lobby shows it); `min`/`max` limit when `start()` works |
 | `start(options?)` | host: start for everybody (needs `min` players). `options` is any JSON every client receives |

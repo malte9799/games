@@ -31,7 +31,7 @@ initGame({
     title: "How to play",
     text: [
       "Numbers count the mines in the 8 cells around them. Open a safe area, flag the mines it pins down, and don't click a mine. Your first click is always safe.",
-      "Right-click (or Flag mode / F on touch screens) places a flag. Clicking a number whose flags are all placed opens its remaining neighbours. Keys: N new game · F flag mode.",
+      "Right-click (or Flag mode / F on touch screens) places a flag. Clicking a number whose flags are all placed opens its remaining neighbours. Keys: N new game · F or Space flag mode · H hint.",
     ],
   },
 });
@@ -48,6 +48,11 @@ let dead = false;
 let won = false;
 let flagMode = false;
 let startMs = 0, endMs = 0;   // timer runs from the first click to win/loss
+let hinted = false;           // hints void the best time
+let bestMs = 0, newBestMs = false;
+const bestKey = () => "minesweeper_best_" + cols + "x" + rows + "x" + numMines;
+function loadBestMs() { try { return parseInt(localStorage.getItem(bestKey())) || 0; } catch { return 0; } }
+function saveBestMs(ms) { try { localStorage.setItem(bestKey(), String(ms)); } catch {} }
 let boom = null;              // { i, j } — the mine that went off
 
 const CANVAS = 440;
@@ -129,6 +134,7 @@ function spawnFlagDust(i, j) {
 }
 
 function revealCell(i, j) {
+  if (dead || won) return;   // a chord can keep revealing after a mine went off
   const c = grid[i][j];
   if (c.revealed || c.flagged) return;
   if (firstClick) { placeMines(i, j); firstClick = false; startMs = millis(); }
@@ -172,6 +178,9 @@ function checkWin() {
       if (!grid[i][j].mine && !grid[i][j].revealed) return;
   won = true;
   endMs = millis();
+  const ms = Math.round(endMs - startMs);
+  bestMs = loadBestMs();
+  if (!hinted && ms > 0 && (!bestMs || ms < bestMs)) { bestMs = ms; newBestMs = true; saveBestMs(ms); }
   // auto-flag the remaining mines
   for (let i = 0; i < cols; i++)
     for (let j = 0; j < rows; j++)
@@ -191,6 +200,7 @@ function minesLeft() {
 
 function hintStep() {
   if (dead || won) { flashNote("Game over — start a new one."); return; }
+  hinted = true;
   if (firstClick) { revealCell(floor(cols / 2), floor(rows / 2)); flashNote("Opened a safe cell."); return; }
   // prefer safe cells on the edge of the opened area — those are the ones a
   // player is actually stuck on
@@ -248,6 +258,7 @@ function newGame() {
   dead = false;
   won = false;
   boom = null;
+  hinted = false; newBestMs = false; bestMs = loadBestMs();
   startMs = endMs = 0;
   flagMode = false;
   clearParticles();
@@ -451,12 +462,13 @@ function draw() {
 
   const t = fmtTime((endMs || (startMs ? millis() : 0)) - startMs);
   if (won) {
-    setStatus("swept clean in " + t, "solved");
-    drawBoardOverlay(PAD, PAD, cols * cs, rows * cs, "Cleared!", t + " · " + numMines + " mines", PAL.mint);
+    const bt = bestMs ? (newBestMs ? " · new best!" : " · best " + fmtTime(bestMs)) : "";
+    setStatus("swept clean in " + t + bt, "solved");
+    drawBoardOverlay(PAD, PAD, cols * cs, rows * cs, newBestMs ? "New best!" : "Cleared!", t + " · " + numMines + " mines" + (newBestMs ? "" : bt), PAL.mint);
   } else if (dead) {
     setStatus("boom — " + t, "dead");
   } else {
-    setStatus(minesLeft() + " mines left · " + t + (flagMode ? " · flag mode" : ""), null);
+    setStatus(minesLeft() + " mines left · " + t + (flagMode ? " · flag mode" : "") + (bestMs && !startMs ? " · best " + fmtTime(bestMs) : ""), null);
   }
 }
 
@@ -490,6 +502,8 @@ function mousePressed() {
 }
 
 function keyPressed() {
+  if (keyIsDown(CONTROL) || keyIsDown(91) || keyIsDown(93) || keyIsDown(ALT)) return;  // keep browser shortcuts
+  if (key === "h" || key === "H") { confirmHint(hintStep); return false; }
   if (key === "n" || key === "N") { newGame(); return false; }
   if (key === "f" || key === "F") { toggleFlagMode(); return false; }
   if (key === " ") {

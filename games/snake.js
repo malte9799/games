@@ -31,7 +31,7 @@ initGame({
     anim: infoAnim,
     title: "How to play",
     text: [
-      "Steer with the arrow keys or WASD (or swipe), eat the glowing food to grow, and don't run into your own body. Space gives a short boost that burns tail length. P pauses.",
+      "Steer with the arrow keys or WASD (or swipe), eat the glowing food to grow, and don't run into your own body. Space gives a short boost that burns tail length. P pauses, N restarts.",
       "2 Players: P1 arrows + Space boost, P2 WASD + Shift boost — the first snake to crash loses. With “Wrap edges” off, the walls are deadly too.",
     ],
   },
@@ -106,7 +106,10 @@ function spawnFood() {
 }
 
 function spawnFoodAt(cells) {
-  cells.forEach((c, i) => { if (i % 2 === 0) food.push({ x: c.x, y: c.y }); });
+  // only cells on the board (a wall-crash head sits outside it)
+  cells.forEach((c, i) => {
+    if (i % 2 === 0 && c.x >= 0 && c.x < gridW && c.y >= 0 && c.y < gridH) food.push({ x: c.x, y: c.y });
+  });
 }
 
 function newGame() {
@@ -121,27 +124,31 @@ function newGame() {
   winner = null;
   newBest = false;
   s1Boost = s2Boost = false;
-  _t = 0; _s1Next = 0; _s2Next = 0;
+  _t = 0; _s1Next = 0; _s2Next = 0; _last = performance.now();
   loadBest();
   clearParticles();
   setStatus(twoPlayer ? "P1 vs P2 · press a key to start" : "press a key or tap to start" + (best ? " · best " + best : ""), null);
   clearInterval(tickTimer);
-  tickTimer = setInterval(mainTick, 40);
+  tickTimer = setInterval(mainTick, 10);
 }
 
-let _t = 0;
+let _t = 0;           // game clock in ms (real elapsed time while running, never advances while paused)
+let _last = 0;        // performance.now() of the previous tick
 let _s1Next = 0, _s2Next = 0;
 
 function mainTick() {
+  const now = performance.now();
+  const dt = Math.min(now - _last, 100);   // clamp: a throttled/hidden tab must not fast-forward the game
+  _last = now;
   if (!started || gameOver || paused) return;
-  _t += 40;
+  _t += dt;
 
   const move1 = _t >= _s1Next;
   const move2 = twoPlayer && _t >= _s2Next;
 
   if (move1) {
     const iv = s1Boost ? Math.max(40, tickInterval(s1) / 2) : tickInterval(s1);
-    _s1Next = _t + iv;
+    _s1Next = Math.max(_s1Next + iv, _t);
     if (!s1.dead) {
       if (s1Boost) spawnBoostSparks(s1);
       advanceSnake(s1, s1Boost);
@@ -150,7 +157,7 @@ function mainTick() {
   }
   if (move2) {
     const iv = s2Boost ? Math.max(40, tickInterval(s2) / 2) : tickInterval(s2);
-    _s2Next = _t + iv;
+    _s2Next = Math.max(_s2Next + iv, _t);
     if (!s2.dead) {
       if (s2Boost) spawnBoostSparks(s2);
       advanceSnake(s2, s2Boost);
@@ -194,15 +201,44 @@ function advanceSnake(s, boost) {
 
 // Board placement below the UI overlay — one source of truth shared by the
 // draw loop and every screen-space effect (sparks, food positions).
+// Cached: offsetHeight forces a layout, so it is only re-read when the overlay
+// resizes (ResizeObserver) or the window / grid changes.
+let _layout = null, _layoutKey = "", _uiH = 60, _uiDirty = true;
 function boardLayout() {
-  const uiH = document.getElementById("ui-overlay")?.offsetHeight ?? 60;
-  const availH = height - uiH;
+  if (_uiDirty) {
+    _uiH = document.getElementById("ui-overlay")?.offsetHeight ?? 60;
+    _uiDirty = false;
+  }
+  const k = width + "," + height + "," + gridW + "," + gridH + "," + _uiH;
+  if (_layout && k === _layoutKey) return _layout;
+  const availH = height - _uiH;
   const cs = Math.max(4, Math.floor(Math.min(width / gridW, availH / gridH)));
-  return {
+  _layoutKey = k;
+  _layout = {
     cs,
     offX: Math.floor((width - cs * gridW) / 2),
-    offY: uiH + Math.floor((availH - cs * gridH) / 2),
+    offY: _uiH + Math.floor((availH - cs * gridH) / 2),
   };
+  return _layout;
+}
+
+// Static board (well + dot grid) rendered once into a buffer, rebuilt only when it changes.
+let _gridG = null, _gridKey = "";
+function boardBuffer(cs, bw, bh) {
+  const k = [cs, gridW, gridH, String(PAL.well), String(PAL.line), pixelDensity()].join("|");
+  if (_gridG && k === _gridKey) return _gridG;
+  if (_gridG) _gridG.remove();
+  _gridG = createGraphics(bw, bh);
+  _gridG.noStroke();
+  _gridG.fill(...PAL.well);
+  _gridG.rect(0, 0, bw, bh, Math.min(14, cs));
+  if (cs >= 8) {
+    _gridG.fill(...PAL.line);
+    for (let x = 1; x < gridW; x++)
+      for (let y = 1; y < gridH; y++) _gridG.circle(x * cs, y * cs, 2);
+  }
+  _gridKey = k;
+  return _gridG;
 }
 
 function spawnDeathSparks(s) {
@@ -463,6 +499,13 @@ function setup() {
   cnv.parent("canvas-wrap");
   newGame();
 
+  const ov = document.getElementById("ui-overlay");
+  if (ov && window.ResizeObserver) new ResizeObserver(() => { _uiDirty = true; }).observe(ov);
+  // auto-pause when the tab is hidden
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && started && !gameOver && !paused) togglePause();
+  });
+
   // swipe to steer P1, tap to start / restart
   const wrap = document.getElementById("canvas-wrap");
   wrap.style.touchAction = "none";
@@ -484,7 +527,7 @@ function setup() {
 
 function startGame() {
   started = true;
-  _t = 0; _s1Next = 0; _s2Next = 0;
+  _t = 0; _s1Next = 0; _s2Next = 0; _last = performance.now();
   updateRunningStatus();
 }
 
@@ -497,6 +540,7 @@ function mousePressed(e) {
 
 function windowResized() {
   resizeCanvas(windowWidth, windowHeight);
+  _uiDirty = true;
 }
 
 function draw() {
@@ -507,13 +551,7 @@ function draw() {
   // board: soft dot grid, solid frame when the walls are deadly
   const bw = gridW * cs, bh = gridH * cs;
   noStroke();
-  fill(...PAL.well);
-  rect(offX, offY, bw, bh, Math.min(14, cs));
-  if (cs >= 8) {
-    fill(...PAL.line);
-    for (let x = 1; x < gridW; x++)
-      for (let y = 1; y < gridH; y++) circle(offX + x * cs, offY + y * cs, 2);
-  }
+  image(boardBuffer(cs, bw, bh), offX, offY);
   noFill();
   if (edgeLoop) { stroke(...PAL.line); strokeWeight(1); }
   else { stroke(...PAL.lineHi); strokeWeight(3); }
@@ -650,6 +688,7 @@ function drawSnakeBody(s, offX, offY, cs) {
 function keyPressed() {
   // ignore typing into the overlay's dropdown / sliders
   if (document.activeElement && /^(SELECT|INPUT)$/.test(document.activeElement.tagName)) return;
+  if ((key === "n" || key === "N") && !keyIsDown(CONTROL) && !keyIsDown(91)) { newGame(); return false; }
   if (gameOver) {
     if (keyCode === 32 || keyCode === ENTER) { newGame(); return false; }
     return;

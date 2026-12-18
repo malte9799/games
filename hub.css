@@ -4,6 +4,9 @@
 #hub > .back-link { position: fixed; top: 24px; right: 150px; z-index: 11; }
 #hub > * { min-width: 0; }
 @media (max-width: 640px) { #hub { padding: 64px 14px 16px; } }
+/* notch / Dynamic Island: index.html sets viewport-fit=cover, so the hub keeps clear of the safe area */
+#hub { padding-top: calc(64px + env(safe-area-inset-top)); padding-left: max(24px, env(safe-area-inset-left)); padding-right: max(24px, env(safe-area-inset-right)); padding-bottom: max(20px, env(safe-area-inset-bottom)); }
+@media (max-width: 640px) { #hub { padding-left: max(14px, env(safe-area-inset-left)); padding-right: max(14px, env(safe-area-inset-right)); padding-bottom: max(16px, env(safe-area-inset-bottom)); } }
 .hub-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 22px; }
 .hub-bar h1 { margin: 0; font: var(--title-weight) 30px/1.1 var(--font-display); letter-spacing: var(--title-tracking); text-transform: var(--title-transform); }
 .hub-modes { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -62,7 +65,7 @@ body.hub-game-open { overflow-x: hidden; }
 .ttt { display: grid; justify-items: center; gap: 16px; }
 .ttt-head { display: grid; gap: 8px; justify-items: center; width: 100%; }
 .ttt-seats { display: flex; align-items: center; justify-content: center; gap: 10px; flex-wrap: wrap; }
-.ttt-vs { font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: .12em; }
+.ttt-vs { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .12em; }
 .ttt-seat { display: flex; align-items: center; gap: 8px; padding: 6px 12px 6px 8px; border-radius: 999px; border: var(--border-w) solid var(--hairline); background: var(--chip-bg); transition: border-color .2s, box-shadow .2s; }
 .ttt-seat.x { --c: var(--tx); } .ttt-seat.o { --c: var(--to); }
 .ttt-seat.turn { border-color: var(--c); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 25%, transparent); }
@@ -162,7 +165,7 @@ body.hub-game-open { overflow-x: hidden; }
 .hub-how { gap: 12px; }
 
 /* ---- game card grids (Mehrspieler + Einzelspieler share the card look of the old start page) ---- */
-#home .card-meta { margin-top: 8px; font: 600 11px var(--font); letter-spacing: .12em; text-transform: uppercase; color: var(--dim); }
+#home .card-meta { margin-top: 8px; font: 600 11px var(--font); letter-spacing: .12em; text-transform: uppercase; color: var(--muted); }
 #home .card[data-game] { cursor: pointer; }
 #home .card[aria-disabled="true"] { cursor: default; }
 /* guests only watch the host choose: the cards stay fully readable, they just do not react */
@@ -196,7 +199,8 @@ body.hub-game-open { overflow-x: hidden; }
   border-color: color-mix(in srgb, var(--accent) 45%, var(--hairline));
   box-shadow: var(--card-hover-shadow);
 }
-#home .card:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+#home .card:focus-visible, #home .card:has(> .card-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 3px; }
+#home .card-link:focus-visible { outline: none; }
 #home .card .preview {
   position: relative;
   aspect-ratio: 5 / 3;
@@ -298,7 +302,7 @@ body.hub-game-open { overflow-x: hidden; }
 .mx-seat.gone { opacity: .45; text-decoration: line-through; }
 .mx-seat.won { border-color: var(--mxp); }
 .mx-seat.lost { border-color: var(--rose); }
-.mx-vs { font-size: 12px; color: var(--dim); text-transform: uppercase; letter-spacing: .12em; }
+.mx-vs { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .12em; }
 .mx-nm { font-size: 14px; font-weight: 600; }
 .mx-pts { min-width: 22px; text-align: center; padding: 2px 8px; border-radius: 999px; background: color-mix(in srgb, var(--rose) 16%, transparent); color: var(--rose); font-variant-numeric: tabular-nums; font-size: 13px; }
 .mx-meta { font-size: 12px; color: var(--muted); white-space: nowrap; margin-right: 92px; }
@@ -318,7 +322,7 @@ body.hub-game-open { overflow-x: hidden; }
 .mx-ranks-hint { margin: 0; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; text-align: center; }
 .mx-ranks-hint span { color: var(--dim); text-transform: none; letter-spacing: 0; }
 .mx-grp { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.mx-grp-t { flex: none; width: 44px; font-size: 11px; color: var(--dim); text-transform: uppercase; letter-spacing: .08em; text-align: right; }
+.mx-grp-t { flex: none; width: 44px; font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .08em; text-align: right; }
 .mx-rank { flex: none; min-width: 48px; padding: 9px 10px; font-size: 14px; line-height: 1; font-variant-numeric: tabular-nums; }
 .mx-rank:disabled { opacity: .25; cursor: default; }
 .mx-rank.sel { border-color: var(--mxp); background: color-mix(in srgb, var(--mxp) 15%, transparent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--mxp) 25%, transparent); }
@@ -670,3 +674,8 @@ body.hub-game-open { overflow-x: hidden; }
 .mm-chat-in:focus { outline: 2px solid var(--accent); }
 .mm-chat-send { padding: 8px 14px; font-size: 13.5px; font-weight: 700; }
 
+/* touch: 40px minimum targets on coarse pointers */
+@media (pointer: coarse) {
+  #home .star-btn { min-width: 40px; min-height: 40px; }
+  .hub-foot .hub-link { min-width: 40px; min-height: 40px; }
+}

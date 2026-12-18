@@ -10,8 +10,18 @@ export const ROOT = resolve(import.meta.dirname, '..');
 export const gameIds = () =>
   [...readFileSync(resolve(ROOT, 'manifest.js'), 'utf8').matchAll(/\{ id: "([a-z0-9-]+)"/g)].map(m => m[1]);
 
-export const gamePage = id =>
-  readFileSync(resolve(ROOT, 'index.html'), 'utf8').replace(
-    '<head>',
-    `<head>\n<base href="../" />\n<meta name="game" content="${id}" />`,
+// id -> title from the registry in manifest.js (parsed, not imported: it is a browser script)
+const gameTitles = () =>
+  Object.fromEntries(
+    [...readFileSync(resolve(ROOT, 'manifest.js'), 'utf8').matchAll(/\{ id: "([a-z0-9-]+)",\s*title:\s*"([^"]+)"/g)]
+      .map(m => [m[1], m[2]]),
   );
+
+const escapeHtml = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+export const gamePage = id => {
+  const title = gameTitles()[id] ?? id;
+  return readFileSync(resolve(ROOT, 'index.html'), 'utf8')
+    .replace('<head>', () => `<head>\n<base href="../" />\n<meta name="game" content="${id}" />`)
+    .replace('<title>Games</title>', () => `<title>${escapeHtml(title)} · Games</title>`);
+};

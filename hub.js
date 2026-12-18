@@ -120,7 +120,7 @@ window.addEventListener("themechange", () => themeFontReady().then(buildMpCards)
 function renderLobby() {
   const s = MP.state, room = inRoom();
   if (room) fromLink = false;
-  const showMulti = !!run || room || fromLink;    // in a room (or invited by link): multiplayer games only
+  const showMulti = !!run || room || fromLink || MP.hasSession;    // in a room (or invited by link): multiplayer games only
   const showSolo = !showMulti;                    // outside a room: single-player games
 
   $("hub-lobby").hidden = !showMulti;
@@ -131,6 +131,11 @@ function renderLobby() {
   if (!showMulti) return;
   if (!room) {
     act.innerHTML = "";
+    if (MP.hasSession) {                            // connection lost and given up, the seat is kept
+      top.innerHTML = `<div class="hub-card hub-welcome"><h2>Verbindung verloren</h2><p>Dein Platz im Raum bleibt erhalten.</p><button class="primary" id="hub-reconnect">Neu verbinden</button></div>`;
+      syncCards();
+      return;
+    }
     top.innerHTML = fromLink ? "" : `<div class="hub-card hub-welcome"><h2>Spielt gemeinsam</h2>
       <p>Raum erstellen, Code oder Link an Freunde schicken, ein Spiel wählen – und zwischen den Spielen wechseln, ohne dass der Raum auseinanderfällt. Kein Konto, direkte Verbindung.</p>
       <button class="primary" id="hub-open">${s ? "Verbinde …" : "Raum erstellen oder beitreten"}</button></div>`;
@@ -140,7 +145,7 @@ function renderLobby() {
   const g = s.game && def(s.game);
   const n = s.players.length;
   const why = !g ? "Wähle ein Spiel." : n < g.min ? `Warte auf Mitspieler (mind. ${g.min}).` : n > g.max ? `Zu viele Spieler für dieses Spiel (max. ${g.max}).` : "";
-  top.innerHTML = `<div class="hub-card hub-roomhead"><div class="hub-head"><h2>Spiel wählen</h2><span class="hub-meta">Raum <b>${esc(s.code)}</b> · ${n} Spieler</span></div></div>`;
+  top.innerHTML = `<div class="hub-card hub-roomhead"><div class="hub-head"><h2>Spiel wählen</h2><span class="hub-meta">Raum <b>${esc(s.code)}</b> · ${n} Spieler</span></div>${s.reconnecting ? `<p class="hub-link" role="status">Verbindung unterbrochen – verbinde neu …</p>` : ""}</div>`;
   act.innerHTML = s.isHost
     ? `<div class="hub-act">${why ? `<p>${esc(why)}</p>` : `<p class="hub-wait">Klick auf ein Spiel, um es zu starten.</p>`}</div>`
     : `<p class="hub-wait">Der Host wählt das Spiel${g ? ` – aktuell: <b>${esc(g.title)}</b>` : ""}.</p>`;
@@ -203,6 +208,7 @@ document.addEventListener("click", (e) => {
   if (!t) return;
   if (t.id === "hub-how") openHow();
   else if (t.id === "hub-open") MP.openUI();
+  else if (t.id === "hub-reconnect") MP.reconnect();
 });
 document.addEventListener("keydown", (e) => {
   const card = e.target.closest && e.target.closest("#hub-grid .card");
@@ -226,7 +232,9 @@ function makeCtx(rt, players, options) {
   const key = (type) => rt.id + "/" + type;
   return {
     root: rt.root, options, players,
-    get resumed() { return !!rt.resumed; },     // this client reloaded and came back into a running game
+    get resumed() { return !!rt.resumed; },     // this client reloaded / reconnected and came back into a running game
+    get connected() { return MP.connected && !MP.reconnecting; },   // false while the connection is being restored (send() returns false then)
+    cachedState: () => { const c = cachedState(rt.id); return c ? c.data : null; },   // last "state" this client sent or received in this run
     get me() { return MP.me; },
     get isHost() { return MP.isHost; },
     get hostId() { return MP.state && MP.state.hostId; },
@@ -248,7 +256,7 @@ async function startGame({ game, options, players, resumed }) {
   const id = options && options.run;
   const root = $("hub-stage");
   if (!g || !id) { MP.endGame(); return; }
-  const rt = { id, root, ready: new Set([MP.me.id]), mounted: false, went: false, offs: [], timer: 0, ctx: null, inst: null };
+  const rt = { id, root, ready: new Set([MP.me.id]), mounted: false, went: false, offs: [], timer: 0, ctx: null, inst: null, born: Date.now() };
   rt.offs.push(MP.onMessage(id + "/state", ({ data }) => cacheState(id, data)));   // remember what the host last showed us
   rt.resumed = !!resumed;
   run = rt;
@@ -266,6 +274,9 @@ async function startGame({ game, options, players, resumed }) {
   // hub messages are registered before the module is loaded so nothing is lost while it downloads
   rt.offs.push(MP.onMessage(key("hub:ready"), ({ from }) => { rt.ready.add(from); maybeGo(); }));
   rt.offs.push(MP.onMessage(key("hub:go"), ({ from }) => { if (from === MP.state.hostId) go(); }));
+  // a guest that came back asks the host for everything it missed: the game's resync(to) (public state + private data),
+  // or, for games without one, the last "state" the host sent
+  rt.offs.push(MP.onMessage(key("hub:resync"), ({ from }) => { if (run === rt && MP.isHost) hostResync(rt, from); }));
   rt.offs.push(MP.on("leave", () => maybeGo()));
   rt.offs.push(MP.on("host", () => maybeGo()));
 
@@ -281,12 +292,38 @@ async function startGame({ game, options, players, resumed }) {
       const c = cachedState(id);
       if (c) MP.deliver(key("state"), c.data, MP.state.hostId);
       go();
+      askResync(rt);
     } else if (MP.isHost) { rt.timer = setTimeout(() => { if (run === rt && !rt.went) { MP.send(key("hub:go")); go(); } }, READY_TIMEOUT); maybeGo(); }
     else MP.send(key("hub:ready"), null, MP.state.hostId);
   } catch (e) {
     console.error(e);
     if (run === rt) { root.innerHTML = `<p class="hub-loading">${esc(g.title)} konnte nicht geladen werden.</p>`; }
   }
+}
+
+function hostResync(rt, to) {
+  const inst = rt.inst;
+  if (inst && typeof inst.resync === "function") { try { inst.resync(to); } catch (e) { console.error(e); } return; }
+  const c = cachedState(rt.id);
+  if (c) MP.send(rt.id + "/state", c.data, to);
+}
+
+// guest after a reload / reconnect: ask the host (retrying until it is reachable); the request is idempotent, so a
+// second and third one a little later also cover a host that had not seated us again yet
+function askResync(rt) {
+  let tries = 0, okAt = 0;
+  const iv = setInterval(() => {
+    if (run !== rt || MP.isHost || ++tries > 20) return clearInterval(iv);
+    const host = MP.state && MP.state.hostId;
+    if (!host || host === MP.me.id) return;
+    const now = Date.now();
+    if (okAt && now - okAt < (rt.askN === 1 ? 2000 : 3000)) return;
+    if (MP.send(rt.id + "/hub:resync", null, host)) {
+      okAt = now; rt.askN = (rt.askN || 0) + 1;
+      if (rt.askN >= 3) clearInterval(iv);
+    }
+  }, 500);
+  rt.offs.push(() => clearInterval(iv));
 }
 
 function stopGame() {
@@ -312,8 +349,24 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && run && r
 
 MP.on("start", startGame);
 MP.on("pick", () => { const el = $("hub-grid"); if (el) el.scrollIntoView({ behavior: "smooth", block: "center" }); });
-for (const ev of ["end", "close"]) MP.on(ev, () => { stopGame(); clearCachedState(); renderLobby(); renderTools(); });
-for (const ev of ["players", "game", "status", "host", "join", "error"]) MP.on(ev, () => { renderLobby(); renderTools(); });
+MP.on("end", () => { stopGame(); clearCachedState(); renderLobby(); renderTools(); });
+// a close we can recover from (connection lost, seat kept) must keep the cached game state for "Neu verbinden"
+MP.on("close", (e) => { stopGame(); if (!(e && e.resumable)) clearCachedState(); renderLobby(); renderTools(); });
+
+// the connection came back. Guests (and an ex-host that yielded) remount the running game like after a reload; a host
+// that stayed host keeps its page and game, it only lets everybody catch up.
+MP.on("reconnected", ({ isHost, wasHost, downMs }) => {
+  renderLobby(); renderTools();
+  const s = MP.state;
+  if (!s || s.status !== "playing") return;                      // lobby: nothing to restore ("end" came from the lobby message)
+  const runId = s.options && s.options.run;
+  if (!run || run.id !== runId) return;                          // a different game started meanwhile: its "start" event mounted it already
+  if (run.born > Date.now() - (downMs || 0)) return;              // mounted during the outage: already current
+  if (isHost && wasHost) { hostResync(run, undefined); return; }
+  if (isHost) return;                                            // elected while away: the game's own "host" handler took over
+  startGame({ game: s.game, options: s.options, players: s.players, resumed: true });
+});
+for (const ev of ["players", "game", "status", "host", "join", "error", "reconnecting", "lost"]) MP.on(ev, () => { renderLobby(); renderTools(); });
 
 renderLobby();
 MP.openFromUrl();

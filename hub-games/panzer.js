@@ -39,7 +39,7 @@ const TICK_MS = 50, STATE_MS = 1000;
 
 const WEAPONS = [
   { name: "Granate", short: "GRANATE", crater: 34, blast: 60, dmg: 42, cd: 0.7, ammo: -1, n: 1, col: "#ffd27a" },
-  { name: "Wuchtbrumme", short: "WUCHT", crater: 66, blast: 116, dmg: 78, cd: 1.5, ammo: 3, n: 1, col: "#ff7a6e" },
+  { name: "Wuchtbrumme", short: "WUCHT", crater: 66, blast: 116, dmg: 70, cd: 1.5, ammo: 2, n: 1, col: "#ff7a6e" },
   { name: "Streuschuss", short: "STREU", crater: 21, blast: 42, dmg: 24, cd: 1.1, ammo: 4, n: 5, col: "#8fe0ff" },
 ];
 const COLORS = ["#6cb6ff", "#ff6e8c", "#74e2b2", "#ffcc70", "#b098ff", "#ff9c70"];
@@ -118,7 +118,7 @@ export default {
     const tanks = ctx.players.map((p, i) => ({
       i, id: p.id, name: String(p.name || "Spieler").slice(0, 16), color: COLORS[i % COLORS.length],
       x: -100, y: 0, vy: 0, ang: PI / 4, face: 1, elev: PI / 4, tilt: 0, hp: 0, alive: false, gone: false,
-      wpn: 0, ammo: [-1, 3, 4], cd: 0, chg: 0, wins: 0, kills: 0, tx: -100, flash: 0, recoil: 0,
+      wpn: 0, ammo: [-1, 2, 4], cd: 0, chg: 0, wins: 0, kills: 0, tx: -100, flash: 0, recoil: 0,
       intent: { dr: 0, ang: PI / 4, chg: 0, wpn: 0 },
     }));
     const seatOf = (id) => tanks.findIndex((t) => t.id === id);
@@ -379,6 +379,11 @@ export default {
     });
     ctx.onMessage("hello", ({ from }) => { if (isHost()) ctx.send("state", snapshotForSend(), from); });
     const snapshotForSend = () => ({ ph: phases.indexOf(phase), pl: +pl.toFixed(2), rd: round, sd: seed, sl: slots, cr: craters.slice(-400), w: +wind.toFixed(1), wn: winner === null ? -2 : winner, k: tanks.map(snapTank) });
+    ctx.onEvent("join", ({ id }) => {                       // a returning seat: no longer gone, plays again from the next round
+      const t = tanks[seatOf(id)]; if (!t || !t.gone) return;
+      t.gone = false; t.alive = false;
+      if (isHost()) ctx.send("state", snapshotForSend());
+    });
     ctx.onEvent("leave", ({ id }) => {
       const t = tanks[seatOf(id)]; if (!t) return;
       t.gone = true; t.alive = false; t.chg = 0;
@@ -489,7 +494,7 @@ export default {
         // Absicht an den Host
         if (me && me.alive) {
           intentAcc += dt * 1000;
-          const cur = JSON.stringify([me.intent.dr, +me.ang.toFixed(2), Math.round(me.chg * 10), me.wpn]);
+          const cur = me.intent.dr + "|" + me.ang.toFixed(2) + "|" + Math.round(me.chg * 10) + "|" + me.wpn;
           if ((cur !== lastIntent && intentAcc >= 60) || intentAcc >= 400) { intentAcc = 0; lastIntent = cur; ctx.send("in", { dr: me.intent.dr, ang: +me.ang.toFixed(3), chg: +me.chg.toFixed(2), wpn: me.wpn }, ctx.hostId); }
         }
       }
@@ -783,6 +788,7 @@ export default {
 
     let hello = 0;
     return {
+      resync(to) { if (isHost()) ctx.send("state", snapshotForSend(), to); },
       go() {
         started = true;
         if (isHost()) { if (phase === "wait") newRound(); }

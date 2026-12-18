@@ -38,7 +38,7 @@
       full: "Der Raum ist voll oder das Spiel läuft schon.", noRoom: "Kein Raum mit diesem Code gefunden.",
       netFail: "Verbindung fehlgeschlagen. Prüfe deine Internetverbindung.", hostLeft: "Der Host hat den Raum verlassen.", kicked: "Der Host hat dich aus dem Raum entfernt.", kick: "Entfernen",
       qrShow: "QR-Code anzeigen", qrHide: "QR-Code ausblenden", qrTitle: "Mitspieler einladen", qrHint: "QR-Code scannen – öffnet direkt diesen Raum", close: "Schließen", button: "Mehrspieler",
-      inGame: "Spiel läuft", back: "Zurück zur Lobby", lobbyBtn: "Lobby", profileT: "Profil", avatar: "Avatar", color: "Hintergrund", saveProfile: "Speichern", saved: "Gespeichert ✓",
+      reconnecting: "Verbindung unterbrochen – verbinde neu …", syncing: "Synchronisiere …", reconnect: "Neu verbinden", lostT: "Verbindung verloren", lostS: "Dein Platz im Raum {code} bleibt erhalten.", inGame: "Spiel läuft", back: "Zurück zur Lobby", lobbyBtn: "Lobby", profileT: "Profil", avatar: "Avatar", color: "Hintergrund", saveProfile: "Speichern", saved: "Gespeichert ✓",
     },
     en: {
       title: "Multiplayer", sub: "Up to {max} friends — no account, direct connection.", yourName: "Your name", player: "Player",
@@ -49,7 +49,7 @@
       full: "That room is full or already playing.", noRoom: "No room found with that code.",
       netFail: "Couldn't connect. Check your internet connection.", hostLeft: "The host left the room.", kicked: "The host removed you from the room.", kick: "Remove",
       qrShow: "Show QR code", qrHide: "Hide QR code", qrTitle: "Invite players", qrHint: "Scan the QR code — it opens this room directly", close: "Close", button: "Multiplayer",
-      inGame: "Game running", back: "Back to lobby", lobbyBtn: "Lobby", profileT: "Profile", avatar: "Avatar", color: "Background", saveProfile: "Save", saved: "Saved ✓",
+      reconnecting: "Connection lost – reconnecting …", syncing: "Syncing …", reconnect: "Reconnect", lostT: "Connection lost", lostS: "Your seat in room {code} is kept.", inGame: "Game running", back: "Back to lobby", lobbyBtn: "Lobby", profileT: "Profile", avatar: "Avatar", color: "Background", saveProfile: "Save", saved: "Saved ✓",
     },
   };
 
@@ -120,6 +120,7 @@
   // Room session cache: the room survives a page reload in the same tab (sessionStorage, so it ends with the tab
   // and after SESSION_TTL without activity). Only the room code, the name and the seat token are kept.
   const SESSION_KEY = "mp_session", SESSION_TTL = 2 * 60 * 60 * 1000, RESUME_WAIT = 8000;
+  const HOST_WAIT = 8000;                         // a running game waits this long for a host that dropped unexpectedly before electing a new one
   const GRACE_MS = 20000;                          // a player who drops out of a running game keeps the seat this long (reload, flaky network)
   const keep = {
     get() {
@@ -142,8 +143,15 @@
   let net = null;                                  // { send(msg, peerId?), leave(), selfId }
   let tokenPeer = new Map();                       // seat token -> peer id
   let peerTok = new Map();                         // peer id -> seat token
+  let hostWait = 0;                                // timer: the host dropped mid-game, give it HOST_WAIT to come back before the role moves on
   let graceTimers = new Map();                     // seat token -> timer that finally removes a player who dropped out of a game
   let connectTimer = 0;
+  // reconnect: an unexpected drop keeps the room (same seat token), retries with backoff and re-syncs after the new socket is up
+  const RECONNECT_MS = 60000;                      // give up after this long (the session is kept: "Neu verbinden")
+  const RETRY_DELAYS = [0, 500, 1000, 2000, 4000, 8000];
+  const SETTLE_MS = 2500;                          // after the new socket opened: listen for everybody's "hi"/"lobby" before announcing anything
+  const HB_IDLE = 10000, HB_DEAD = 4000;           // idle this long -> ping ourselves through the relay; no frame within HB_DEAD -> dead
+  let retryTimer = 0, settleTimer = 0, attemptN = 0;
   let session = 0;                                 // bumps on every host()/join()/leave(), so stale async work can bail out
   let lastError = "";
   const listeners = {};
@@ -159,12 +167,12 @@
 
   const snapshot = () => R && {
     code: R.code, selfId: R.selfId, hostId: R.hostId, isHost: R.hostId === R.selfId, status: R.status,
-    game: R.game, options: R.options, max: R.max, min: cfg.min,
-    players: R.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar || "", accessory: p.accessory || "", color: p.color || "", host: p.id === R.hostId, you: p.id === R.selfId })),
+    game: R.game, options: R.options, max: R.max, min: cfg.min, reconnecting: !!(R.down || R.resync),
+    players: R.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar || "", accessory: p.accessory || "", color: p.color || "", host: p.id === R.hostId, you: p.id === R.selfId, away: graceTimers.has(p.id) })),
   };
 
   // ---- connection ----
-  async function netOpen(code, token) {
+  async function netOpen(code, token, my) {
     // WebSocket to our own room server (server/src/index.js): one connection per player, the server forwards.
     // It replaces the WebRTC mesh over public Nostr relays, which failed between players behind NATs.
     const dial = (url) => new Promise((resolve, reject) => {
@@ -183,36 +191,59 @@
       try { ({ ws, ready } = await dial(url)); break; } catch (e) { lastErr = e; if (e.message === "full") break; }
     }
     if (!ws) throw lastErr || new Error("no relay");
+    // the user left / switched room while we were dialing: never let this socket become `net`
+    if (my !== session) { try { ws.close(); } catch {} throw new Error("stale"); }
     // messages of a room we already left (kept open for a moment, see leave()) are ignored: net no longer points at it
     let mine = null;
+    let lastRx = Date.now(), pingAt = 0, hb = 0, silentUntil = 0;
     const sendRaw = (obj) => { if (ws.readyState === 1) ws.send(JSON.stringify(obj)); };
     // every message says who sent it (f = seat token), so the receiver knows the sender without a handshake
     const send = (msg, peer) => sendRaw({ k: "msg", to: peer || undefined, d: { ...msg, f: token } });
     const introduce = (peer) => {
       if (!R || net !== mine) return;
       send({ t: "hi" }, peer);                                   // introduce ourselves, so both sides know each other's token
-      if (R.hostId === R.selfId) { if (R.status !== "connecting") send(wireLobby(), peer); }
+      if (R.hostId === R.selfId) { if (R.status !== "connecting" && !R.resync) send(wireLobby(), peer); }   // a stale host stays silent until it has listened
       // a guest introduces itself to everybody it meets; the host answers by sending the player list
       else if (R.status === "connecting") send({ t: "hello", name: R.name, avatar: R.avatar, accessory: R.accessory, color: R.color }, peer);
     };
     const handler = (m, peer) => { if (mine && net === mine) onWire(m, peer); };
     ws.onmessage = (ev) => {
+      if (silentUntil > Date.now()) return;                       // debug: pretend the socket is half-open
+      lastRx = Date.now();                                         // every frame is a sign of life
       let m; try { m = JSON.parse(ev.data); } catch { return; }
       if (!mine || net !== mine) return;
+      if (m.k === "msg" && m.from === ready.id) return;            // our own heartbeat echo: never hand it to onWire
       if (m.k === "msg") handler(m.d, m.from);
       else if (m.k === "join") introduce(m.id);
       else if (m.k === "leave") onPeerLeave(m.id);
     };
     // the relay dropped us while we are still in the room (not a deliberate leave, those reset net first)
-    ws.onclose = () => { if (net === mine) fail(t("netFail")); };
-    mine = { send, selfId: ready.id, leave: () => { try { ws.close(1000, "left"); } catch {} } };
+    ws.onclose = () => lost(mine, "close");
+    ws.onerror = () => {};
+    const kill = () => { clearInterval(hb); ws.onmessage = ws.onclose = ws.onerror = null; try { ws.close(); } catch {} };
+    const ping = () => sendRaw({ k: "msg", to: ready.id, d: { t: "ping" } });   // addressed to ourselves: the relay echoes it back
+    mine = {
+      send, selfId: ready.id, kill,
+      leave: () => { clearInterval(hb); try { ws.close(1000, "left"); } catch {} },
+      probe: () => { if (!pingAt) { pingAt = Date.now() - (HB_DEAD - 2500); ping(); } },       // dead after about 2.5 s without any frame
+      dropTest: () => { try { ws.close(4000, "test"); } catch {} },
+      silence: (ms) => { silentUntil = Date.now() + ms; },
+    };
     net = mine;
+    hb = setInterval(() => {
+      if (net !== mine) return clearInterval(hb);
+      const now = Date.now();
+      if (pingAt && lastRx >= pingAt) pingAt = 0;
+      if (pingAt && now - pingAt > HB_DEAD) return lost(mine, "timeout");
+      if (!pingAt && now - lastRx > HB_IDLE) { pingAt = now; ping(); }
+    }, 2000);
     for (const p of ready.peers) introduce(p);                   // everybody already in the room
     return net;
   }
 
   function wipe() {
-    clearTimeout(connectTimer);
+    clearTimeout(connectTimer); clearTimeout(retryTimer); clearTimeout(settleTimer); settleTimer = 0;
+    clearTimeout(hostWait); hostWait = 0;
     for (const tm of graceTimers.values()) clearTimeout(tm);
     graceTimers = new Map();
     if (net) net.leave();
@@ -230,6 +261,74 @@
     ui.render();
   }
 
+  /** like fail(), but the seat can still be resumed ("Neu verbinden"): used when the network is gone, not when the room refused us */
+  function lose(msg) {
+    session++;
+    const saved = keep.get();
+    const had = !!R;
+    wipe();
+    if (saved) keep.set({ ...saved, at: Date.now() });
+    lastError = msg;
+    if (had) { emit("lost", { message: msg }); emit("close", { reason: "error", message: msg, resumable: !!saved }); }
+    emit("error", { message: msg });
+    ui.render();
+  }
+
+  // the socket died while we are in the room (relay restart, network change, sleep, half-open link found by the heartbeat)
+  function lost(mine, why) {
+    if (net !== mine || !R) return;                              // idempotent: onclose and the heartbeat can both fire
+    mine.kill(); net = null;
+    if (R.status === "connecting") return lose(t("netFail"));
+    if (!R.down) { R.down = true; R.downAt = Date.now(); R.wasHost = R.wasHost || R.hostId === R.selfId; attemptN = 0; }
+    R.resync = true;
+    R.dialing = false;
+    clearTimeout(hostWait); hostWait = 0;                         // we are the ones who are away: the sweep after the reconnect decides
+    for (const tm of graceTimers.values()) clearTimeout(tm);     // paused: the sweep after the reconnect re-arms them
+    graceTimers = new Map();
+    tokenPeer = new Map(); peerTok = new Map();
+    clearTimeout(settleTimer); settleTimer = 0;
+    emit("reconnecting", { attempt: attemptN, since: R.downAt, why });
+    ui.render();
+    scheduleRetry(session);
+  }
+  function scheduleRetry(my) {
+    clearTimeout(retryTimer);
+    const base = RETRY_DELAYS[Math.min(attemptN, RETRY_DELAYS.length - 1)];
+    retryTimer = setTimeout(() => attempt(my), base ? base * (1 + Math.random() * 0.3) : 0);
+  }
+  async function attempt(my) {
+    if (my !== session || !R || !R.down || R.dialing) return;
+    if (Date.now() - R.downAt > RECONNECT_MS) return lose(t("netFail"));
+    if (navigator.onLine === false) { retryTimer = setTimeout(() => attempt(my), 2000); return; }   // the "online" event retries at once
+    attemptN++;
+    R.dialing = true;
+    try { await netOpen(R.code, R.token, my); }
+    catch (e) {
+      if (my === session && R && R.down) { R.dialing = false; emit("reconnecting", { attempt: attemptN, since: R.downAt }); ui.render(); scheduleRetry(my); }   // incl. "full" (our own ghost still counts): just retry
+      return;
+    }
+    if (my !== session || !R) return;
+    R.dialing = false; R.down = false;
+    clearTimeout(settleTimer);
+    settleTimer = setTimeout(() => settle(my), SETTLE_MS);        // netOpen already said "hi" to everybody in the welcome
+    ui.render();
+  }
+  const retryNow = () => { if (R && R.down && !R.dialing) { attemptN = Math.min(attemptN, 1); clearTimeout(retryTimer); attempt(session); } };
+
+  // the end of a reconnect: whoever has not talked to us since the new socket opened is gone
+  function settle(my) {
+    settleTimer = 0;
+    if (my !== session || !R || !net) return;
+    R.resync = false;
+    for (const p of [...R.players]) if (p.id !== R.selfId && R.players.includes(p) && !tokenPeer.has(p.id)) peerGone(p.id);
+    if (!R) return;
+    if (R.hostId === R.selfId) broadcastLobby();                  // the authoritative list, now swept
+    if (net && R.status !== "connecting") net.send({ t: "profile", name: R.name, avatar: R.avatar, accessory: R.accessory, color: R.color });
+    const info = { downMs: Date.now() - (R.downAt || Date.now()), wasHost: !!R.wasHost, isHost: R.hostId === R.selfId, status: R.status };
+    R.downAt = 0; R.wasHost = false; attemptN = 0;
+    emit("reconnected", info); ui.render();
+  }
+
   async function host(opts = {}) {
     if (R) leave();
     const my = ++session;
@@ -239,7 +338,7 @@
     const token = makeToken();
     R = { code: makeCode(), selfId: token, token, name, hostId: null, status: "connecting", game: cfg.game, options: null, players: [], max: cfg.max, avatar: myAvatar(), accessory: myAccessory(), color: myColor() };
     ui.render();
-    try { await netOpen(R.code, token); } catch (e) { console.error(e); if (my === session) fail(t("netFail")); throw e; }
+    try { await netOpen(R.code, token, my); } catch (e) { console.error(e); if (my === session) fail(t("netFail")); throw e; }
     if (my !== session) return;
     R.hostId = R.selfId;
     R.players = [{ id: R.selfId, name, avatar: R.avatar, accessory: R.accessory, color: R.color }];
@@ -260,7 +359,7 @@
     const token = makeToken();
     R = { code, selfId: token, token, name, hostId: null, status: "connecting", game: cfg.game, options: null, players: [], max: cfg.max, avatar: myAvatar(), color: myColor() };
     ui.render();
-    try { await netOpen(code, token); } catch (e) { console.error(e); if (my === session) fail(t("netFail")); throw e; }
+    try { await netOpen(code, token, my); } catch (e) { console.error(e); if (my === session) fail(t("netFail")); throw e; }
     if (my !== session) return;
     connectTimer = setTimeout(() => { if (my === session && R && R.status === "connecting") fail(t("noRoom")); }, 20000);
     ui.render();
@@ -294,7 +393,7 @@
   // { t: "g", k: type, d: data }      anybody -> anybody  game message
   const playerOf = (id) => { const p = R && R.players.find((x) => x.id === id); return p ? { id: p.id, name: p.name, avatar: p.avatar || "", accessory: p.accessory || "", color: p.color || "", host: p.id === R.hostId, you: p.id === R.selfId } : null; };
   const wireLobby = () => ({ t: "lobby", players: R.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar || "", accessory: p.accessory || "", color: p.color || "" })), hostId: R.hostId, status: R.status, game: R.game, options: R.options, max: R.max });
-  const broadcastLobby = () => { if (net && R && R.hostId === R.selfId) net.send(wireLobby()); };
+  const broadcastLobby = () => { if (net && R && !R.resync && R.hostId === R.selfId) net.send(wireLobby()); };
 
   // peer id (or undefined = everybody) for a seat token; unknown token → null (never fall back to a broadcast)
   const peerFor = (tok) => (tok ? tokenPeer.get(tok) || null : undefined);
@@ -303,9 +402,10 @@
     if (!m || typeof m !== "object" || !net || !R) return;
     const from = typeof m.f === "string" ? m.f : "";
     if (!from) return;
+    if (from === R.selfId) return;
     tokenPeer.set(from, peer); peerTok.set(peer, from);     // every message teaches us where this seat talks from
     if (graceTimers.has(from)) { clearTimeout(graceTimers.get(from)); graceTimers.delete(from); }   // it is back
-    if (from === R.selfId) return;
+    if (hostWait && from === R.hostId) { clearTimeout(hostWait); hostWait = 0; ui.render(); }   // the host is back in time: no election
     const isHost = R.hostId === R.selfId;
     switch (m.t) {
       case "hi":
@@ -329,7 +429,7 @@
         break;
       }
       case "full":
-        if (!isHost) fail(t("full"));
+        if (!isHost && from === R.hostId && !R.players.some((p) => p.id === R.selfId)) fail(t("full"));   // only the host may refuse us, and only if we have no seat
         break;
       case "kick":                                            // the host removed somebody
         if (from !== R.hostId) break;
@@ -342,7 +442,8 @@
         // who may speak for the room: whoever we are connecting to; otherwise the current host, the successor
         // when the old host is gone, and of two hosts (after a reload both may think so) the lower token wins
         if (R.hostId && from !== R.hostId) {
-          if (isHost ? !(from < R.selfId) : !(!tokenPeer.has(R.hostId) || from < R.hostId)) return;
+          // a host that was away (resync) always yields to whoever claims the room now
+          if (isHost ? (R.resync ? false : !(from < R.selfId)) : !(!tokenPeer.has(R.hostId) || from < R.hostId)) return;
         }
         applyLobby(m, from, peer);
         break;
@@ -378,7 +479,7 @@
     R.hostId = from;
     R.players = cleanPlayers(m.players);
     R.max = Math.min(12, m.max | 0 || R.max);
-    const prevGame = R.game;
+    const prevGame = R.game, prevRun = R.options && R.options.run, wasPlaying = R.status === "playing";
     R.game = m.game ? String(m.game) : null;
     R.options = m.options ?? null;
     // players who joined / left since the last list
@@ -388,8 +489,8 @@
     const listed = R.players.some((p) => p.id === R.selfId);
     const running = m.status === "playing";
     // a running game is joined only with a seat in it; otherwise we wait in the lobby (and ask to be let in below)
-    if (running && listed) { if (R.status !== "playing") onStart({ game: R.game, options: R.options, players: R.players, resumed: true }); }
-    else if (!running && R.status !== "lobby") { R.status = "lobby"; emit("status", "lobby"); }
+    if (running && listed) { if (!wasPlaying || (R.options && R.options.run) !== prevRun) onStart({ game: R.game, options: R.options, players: R.players, resumed: true }); }   // also when another game started while we were away
+    else if (!running && R.status !== "lobby") { R.status = "lobby"; emit("status", "lobby"); if (wasPlaying) emit("end", {}); }   // the game ended while we were away
     if (prevGame !== R.game) emit("game", R.game);
     emit("players", snapshot().players);
     // not in the list yet (joining, or back after a reload): ask the host to seat us
@@ -403,11 +504,18 @@
     // stale leave of a connection the player already replaced (reload): nothing to do
     if (!id || tokenPeer.get(id) !== peer) return;
     tokenPeer.delete(id);
+    peerGone(id);
+  }
+
+  function peerGone(id) {
     if (!R || !R.players.some((p) => p.id === id)) return;
     // a running game keeps the seat of a player who drops out for GRACE_MS: no "leave" reaches the game, so nothing
-    // is forfeited, and the same player comes back to the same seat. The host role still moves on at once.
+    // is forfeited, and the same player comes back to the same seat. A host that drops gets HOST_WAIT to come back
+    // (short network blips are common on phones); only then does the role move on, which most games answer by voiding the round.
     if (R.status === "playing" && id !== R.selfId) {
-      if (id === R.hostId) electHost(id);
+      if (id === R.hostId && !hostWait) {
+        hostWait = setTimeout(() => { hostWait = 0; if (R && R.hostId === id && !tokenPeer.has(id)) electHost(id); }, HOST_WAIT);
+      }
       clearTimeout(graceTimers.get(id));
       graceTimers.set(id, setTimeout(() => { graceTimers.delete(id); if (R && !tokenPeer.has(id)) dropPlayer(id); }, GRACE_MS));
       ui.render();
@@ -418,7 +526,8 @@
 
   // the player who has been in the room the longest takes over the host role; everybody computes the same answer
   function electHost(previous) {
-    const next = R.players.find((p) => p.id !== previous);
+    const alive = (p) => p.id === R.selfId || (tokenPeer.has(p.id) && !graceTimers.has(p.id));   // prefer somebody who is reachable right now
+    const next = R.players.find((p) => p.id !== previous && alive(p)) || R.players.find((p) => p.id !== previous);
     R.hostId = next ? next.id : R.selfId;
     emit("host", { hostId: R.hostId, previous, you: R.hostId === R.selfId });
     if (R.hostId === R.selfId) broadcastLobby();
@@ -441,6 +550,7 @@
     const gone = R.players.find((p) => p.id === id);
     if (!gone) return;
     const wasHost = id === R.hostId;
+    if (wasHost) { clearTimeout(hostWait); hostWait = 0; }
     R.players = R.players.filter((p) => p.id !== id);
     emit("leave", { id: gone.id, name: gone.name, host: wasHost, you: false });
     if (wasHost) {
@@ -492,7 +602,7 @@
 
   /** host: start the game for everybody in the room right now. options is any JSON the game wants everybody to get. */
   function start(options = null) {
-    if (!needHost("start") || R.status !== "lobby" || !canStart()) return false;
+    if (!needHost("start") || !net || R.resync || R.status !== "lobby" || !canStart()) return false;
     const players = R.players.map((p) => ({ id: p.id, name: p.name, avatar: p.avatar, accessory: p.accessory, color: p.color }));
     net.send({ t: "start", game: R.game, options, players });
     onStart({ game: R.game, options, players });
@@ -501,7 +611,7 @@
 
   /** host: the game is over – everybody is back in the lobby, the room stays. */
   function endGame() {
-    if (!needHost("endGame") || R.status !== "playing") return;
+    if (!needHost("endGame") || !net || R.status !== "playing") return;
     net.send({ t: "end" });
     onEnd();
   }
@@ -530,10 +640,10 @@
     lastError = "";
     R = { code: saved.code, selfId: saved.token, token: saved.token, name: saved.name, hostId: null, status: "connecting", game: cfg.game, options: null, players: [], max: cfg.max, avatar: myAvatar(), accessory: myAccessory(), color: myColor() };
     ui.render();
-    netOpen(saved.code, saved.token).then(() => {
+    netOpen(saved.code, saved.token, my).then(() => {
       if (my !== session || !R) return;
       connectTimer = setTimeout(() => { if (my === session && R && R.status === "connecting") becomeHost(); }, RESUME_WAIT);
-    }, (e) => { console.error(e); if (my === session) fail(t("netFail")); });
+    }, (e) => { if (e && e.message !== "stale") console.error(e); if (my === session) lose(t("netFail")); });   // keep the seat: "Neu verbinden" tries again
   }
 
   function becomeHost() {
@@ -636,7 +746,7 @@
     render(prefill) {
       if (R) { this.linkJoin = false; keep.set({ code: R.code, name: R.name, token: R.token, at: Date.now() }); }
       dock.render();
-      for (const b of this.buttons) { b.classList.toggle("mp-live", !!R && R.status !== "connecting"); b.textContent = R ? t("lobbyBtn") : t("button"); }   // in a room the button says Lobby
+      for (const b of this.buttons) { b.classList.toggle("mp-live", !!R && R.status !== "connecting"); b.classList.toggle("mp-down", !!R && !!(R.down || R.resync)); b.textContent = R ? t("lobbyBtn") : t("button"); }   // in a room the button says Lobby
       if (!this.el || !this.open) return;
       const box = this.el.querySelector(".mp-box");
       const keepCode = prefill || (this.el.querySelector("#mp-code") || {}).value || (lastError ? this.lastCode : "") || "";
@@ -653,8 +763,12 @@
       const shareBtn = navigator.share ? `<button class="mp-sec mp-wide mp-copy" data-act="share">${shareIco}${t("share")}</button>` : "";   // native share sheet (AirDrop, Messages, …) where the browser has one
       const linkBtn = shareBtn + `<button class="mp-sec mp-wide mp-copy" data-act="copy">${copyIco}${this.copied ? t("copied") : t("copyLink")}</button>`;
       let h;
+      const saved = !R ? keep.get() : null;
+      const down = !!R && !!(R.down || R.resync);
+      const linkMsg = down ? `<p class="mp-link${R.down ? "" : " mp-link-sync"}" role="status"><span class="mp-spin" aria-hidden="true"></span>${R.down ? t("reconnecting") : t("syncing")}</p>` : "";
       if (!R) {
         h = `${head}<p class="mp-sub">${t("sub", { max: cfg.max })}</p></div>
+          ${saved ? `<div class="mp-section mp-lostbox"><b>${t("lostT")}</b><small>${t("lostS", { code: esc(saved.code) })}</small><button class="mp-primary mp-wide" data-act="resume">${t("reconnect")}</button></div>` : ""}
           <div class="mp-field"><label for="mp-name">${t("yourName")}</label><input id="mp-name" maxlength="12" autocomplete="off" spellcheck="false" value="${esc(keepName ?? store.get(cfg.nameKey))}" placeholder="${esc(t("player"))}"></div>
           ${this.linkJoin && !lastError ? "" : `<div class="mp-section"><b>${t("hostT")}</b><small>${t("hostS")}</small><button class="mp-primary mp-wide" data-act="host">${t("create")}</button></div>
           <div class="mp-or"><span>${t("or")}</span></div>`}
@@ -665,17 +779,19 @@
       } else {
         const isHost = S.isHost, playing = R.status === "playing", enough = canStart(), tooMany = cfg.gameMax != null && R.players.length > cfg.gameMax;
         const keepPname = (this.el.querySelector("#mp-pname") || {}).value;
-        const list = S.players.map((p) => `<li class="${p.you ? "me" : ""}">${compHtml(p.avatar || "", "", 30, p.color || "")}${p.host ? CROWN : ""}<span class="mp-nm">${esc(p.name)}${p.you ? `<em>${t("you")}</em>` : ""}${p.host ? `<em>${t("host")}</em>` : ""}</span>${isHost && !p.you ? `<button type="button" class="mp-kick" data-act="kick" data-id="${esc(p.id)}" title="${t("kick")}" aria-label="${t("kick")}: ${esc(p.name)}">✕</button>` : ""}</li>`).join("");
+        const list = S.players.map((p) => `<li class="${p.you ? "me" : ""}${p.away ? " away" : ""}">${compHtml(p.avatar || "", "", 30, p.color || "")}${p.host ? CROWN : ""}<span class="mp-nm">${esc(p.name)}${p.you ? `<em>${t("you")}</em>` : ""}${p.host ? `<em>${t("host")}</em>` : ""}</span>${isHost && !p.you ? `<button type="button" class="mp-kick" data-act="kick" data-id="${esc(p.id)}" title="${t("kick")}" aria-label="${t("kick")}: ${esc(p.name)}">✕</button>` : ""}</li>`).join("");
         let act;
-        if (playing) act = `<p class="mp-hint">${t("inGame")}</p>${isHost ? `<button class="mp-primary mp-wide" data-act="end">${t("back")}</button>` : ""}`;
-        else if (isHost && !cfg.lobbyStart) act = `<button class="mp-primary mp-wide" data-act="pick">${t("pick")}</button>`;
-        else if (isHost) act = `<button class="mp-primary mp-wide" data-act="start" ${enough ? "" : "disabled"}>${t("start")}</button>${enough ? "" : `<p class="mp-hint">${tooMany ? t("tooMany", { n: cfg.gameMax }) : t("needMore")}</p>`}`;
+        const dis = down ? " disabled" : "";
+        if (playing) act = `<p class="mp-hint">${t("inGame")}</p>${isHost ? `<button class="mp-primary mp-wide" data-act="end"${dis}>${t("back")}</button>` : ""}`;
+        else if (isHost && !cfg.lobbyStart) act = `<button class="mp-primary mp-wide" data-act="pick"${dis}>${t("pick")}</button>`;
+        else if (isHost) act = `<button class="mp-primary mp-wide" data-act="start" ${enough && !down ? "" : "disabled"}>${t("start")}</button>${enough ? "" : `<p class="mp-hint">${tooMany ? t("tooMany", { n: cfg.gameMax }) : t("needMore")}</p>`}`;
         else act = `<p class="mp-hint">${t("waitHost")}</p>`;
         h = `${head}</div><div class="mp-coderow">${codeBlock(R.code)}<button class="mp-qr-toggle" data-act="qr" aria-label="${t("qrShow")}" title="${t("qrShow")}"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v0M17 17v4h4"/></svg></button></div>${linkBtn}
           ${R.game ? `<div class="mp-game"><span>${t("game")}</span><b>${esc(gameTitle(R.game))}</b></div>` : ""}
           <div class="mp-me"><button type="button" class="mp-me-big" data-act="prof" aria-label="${t("profileT")}" style="${R.color ? "background:" + R.color : ""}">${compHtml(R.avatar || "", "", 96, R.color || "")}</button><small>${t("profileT")}</small></div>
           <div class="mp-plh"><span>${t("players")}</span><b>${S.players.length}/${R.max}</b></div><ul class="mp-pl">${list}</ul>
           
+          ${linkMsg}
           <div class="mp-act">${act}${leaveBtn}</div>`;
       }
       box.innerHTML = h;
@@ -731,6 +847,7 @@
         case "end": endGame(); break;
         case "pick": this.hide(); emit("pick", {}); break;       // host wants to choose the game: back to the page that shows the picker
         case "leave": leave(); break;
+        case "resume": reconnect(); break;
         case "kick": kick(b.dataset.id); break;
         case "prof": this.profOpen = !this.profOpen; this.renderProf(); break;   // the big own icon opens the profile panel
         case "profclose": this.profOpen = false; this.renderProf(); break;
@@ -757,14 +874,16 @@
   const CROWN = `<svg class="mp-crown" viewBox="0 0 24 24" aria-label="${"Host"}"><path d="M3 8l4.5 4L12 5l4.5 7L21 8l-2 11H5z" fill="currentColor"/></svg>`;
   const hue = (id) => { let h = 0; for (const c of String(id)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
   const dock = {
-    el: null, list: null,
+    el: null, list: null, link: null,
     mount() {
       if (this.el) return this.el;
       this.el = document.createElement("div");
       this.el.id = "mp-dock";
-      this.el.innerHTML = `<div class="mp-dock-btn"></div><ul class="mp-dock-list" aria-label="${t("players")}"></ul>`;
+      this.el.innerHTML = `<div class="mp-dock-btn"></div><div class="mp-dock-link" role="status" hidden></div><ul class="mp-dock-list" aria-label="${t("players")}"></ul>`;
       document.body.appendChild(this.el);
       this.list = this.el.querySelector("ul");
+      this.link = this.el.querySelector(".mp-dock-link");
+      this.link.addEventListener("click", (e) => { if (e.target.closest("[data-act=resume]")) reconnect(); });
       mountButton(this.el.querySelector(".mp-dock-btn"), { className: "primary" });
       this.render();
       return this.el;
@@ -772,7 +891,11 @@
     render() {
       if (!this.el) return;
       const S = R && R.status !== "connecting" ? snapshot() : null;
-      this.list.innerHTML = S ? S.players.map((p) => `<li class="${p.you ? "me" : ""}${p.host ? " host" : ""}">${compHtml(p.avatar || "", "", 28, p.color || "")}${p.host ? CROWN : ""}<span class="mp-dock-nm">${esc(p.name)}${p.you ? `<em>${t("you")}</em>` : ""}</span></li>`).join("") : "";
+      // connection state: reconnecting (automatic) / synchronising / gave up (session kept, button to retry)
+      const saved = !R ? keep.get() : null;
+      const msg = R && R.down ? `<span class="mp-spin" aria-hidden="true"></span>${t("reconnecting")}` : R && R.resync ? `<span class="mp-spin" aria-hidden="true"></span>${t("syncing")}` : saved ? `${t("lostT")} <button type="button" data-act="resume">${t("reconnect")}</button>` : "";
+      if (this.link) { this.link.hidden = !msg; this.link.classList.toggle("mp-lost", !!saved); this.link.innerHTML = msg; }
+      this.list.innerHTML = S ? S.players.map((p) => `<li class="${p.you ? "me" : ""}${p.host ? " host" : ""}${p.away ? " away" : ""}">${compHtml(p.avatar || "", "", 28, p.color || "")}${p.host ? CROWN : ""}<span class="mp-dock-nm">${esc(p.name)}${p.you ? `<em>${t("you")}</em>` : ""}</span></li>`).join("") : "";
     },
   };
 
@@ -808,7 +931,7 @@
   window.Multiplayer = {
     mountDock: () => dock.mount(),
     avatarHtml: (av, acc, size, color) => compHtml(av || "", acc || "", size || 48, color || ""),
-    configure, host, join, leave, kick, send, deliver, on, setGame, start, endGame, roomUrl, mountButton, openFromUrl,
+    configure, host, join, leave, kick, reconnect, resume: reconnect, send, deliver, on, setGame, start, endGame, roomUrl, mountButton, openFromUrl,
     onMessage: (type, fn) => on("message:" + type, fn),
     openUI: (prefill) => ui.show(prefill),
     closeUI: () => ui.hide(),
@@ -816,9 +939,23 @@
     get players() { return R ? snapshot().players : []; },
     get me() { return R && playerOf(R.selfId); },
     get isHost() { return !!R && R.hostId === R.selfId; },
-    get connected() { return !!R && R.status !== "connecting"; },
+    get connected() { return !!R && R.status !== "connecting" && !R.down; },
+    get reconnecting() { return !!R && !!(R.down || R.resync); },
+    get hasSession() { return !R && !!keep.get(); },
+    _debugDrop: () => { if (net) { net.dropTest(); return true; } return false; },          // testing: close the socket (code 4000) as if the network broke
+    _debugSilent: (ms = 15000) => { if (net) { net.silence(ms); return true; } return false; },   // testing: ignore incoming frames for ms (half-open socket)
     get error() { return lastError; },
   };
+
+  /** retry now: while reconnecting skip the backoff; after giving up ("Neu verbinden") resume the kept seat */
+  function reconnect() {
+    if (R) { if (R.down) retryNow(); else if (net) net.probe(); return; }
+    const s = keep.get();
+    if (s) resume(s);
+  }
+  // wake-up triggers: mobile browsers freeze timers and kill sockets in the background, laptops sleep with half-open sockets
+  window.addEventListener("online", () => { retryNow(); if (net) net.probe(); });
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") { retryNow(); if (net) net.probe(); } });
 
   // a reload in the same tab: pick the room up again (after the scripts of the page have run)
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", () => setTimeout(restoreSession, 0));
