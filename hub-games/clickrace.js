@@ -21,7 +21,9 @@ export default {
     root.innerHTML = `<div class="cr"><div class="cr-clock">–</div><button class="primary cr-btn" disabled>Warte auf die anderen …</button><ol class="cr-board"></ol><div class="cr-note"></div></div>`;
     const clock = root.querySelector(".cr-clock"), btn = root.querySelector(".cr-btn"), ol = root.querySelector(".cr-board"), note = root.querySelector(".cr-note");
 
+    const save = () => { try { ctx.persist({ score, names, t0, result, phase }); } catch (e) { /* storage full */ } };
     function render() {
+      save();
       const rows = Object.keys(score).sort((a, b) => score[b] - score[a]);
       ol.innerHTML = rows.map((id) => `<li class="${id === ctx.me.id ? "me" : ""}"><span>${esc(names[id])}${id === ctx.me.id ? " (du)" : ""}</span><b>${score[id]}</b></li>`).join("");
       clock.textContent = phase === "wait" ? "–" : phase === "over" ? "Zeit!" : left + " s";
@@ -57,6 +59,14 @@ export default {
       resync(to) { ctx.send("sync", { score, left, result, phase, names }, to); },
       go() {                                                     // called on every client at the same time
         if (ctx.resumed && !ctx.isHost) { ctx.send("hello", null, ctx.hostId); return; }   // wait for the host's sync instead of restarting
+        const p = ctx.resumed && ctx.isHost && ctx.persisted();   // a reloaded host continues the same round
+        if (p && p.score && p.t0) {
+          for (const id in p.score) if (id in score) score[id] = Math.max(score[id], p.score[id] | 0);
+          t0 = p.t0; left = Math.max(0, DURATION - Math.floor((Date.now() - t0) / 1000));
+          if (p.result) { result = p.result; phase = "over"; render(); } else if (p.phase === "over" || Date.now() - t0 >= DURATION * 1000) { phase = "over"; render(); setTimeout(announce, 1200); } else startClock();
+          ctx.send("sync", { score, left, result, phase, names });
+          return;
+        }
         t0 = Date.now(); left = DURATION; startClock();
       },
       destroy() { clearInterval(tick); clearTimeout(sendT); },

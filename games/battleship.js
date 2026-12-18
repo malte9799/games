@@ -714,7 +714,7 @@ window.createBattleship = (env = {}) => {
     afterMyShot(res);
   }
   function afterMyShot(res) {
-    S.busy = false;
+    S.busy = false; S.resq = null;
     if (S.foeSunk.length === FLEET.length || (res && res.over)) { finish(true, "Die gegnerische Flotte ist versenkt."); return; }
     if (res.r !== "miss") { S.chain = true; renderTurn(); renderAim(); return; }     // Treffer → nochmal dran
     S.chain = false; S.turn = "foe"; renderTurn(); renderAim();
@@ -858,6 +858,45 @@ window.createBattleship = (env = {}) => {
     enterSetup();
   }
   const net = (t, d) => { try { NET.send("bs", { t, r: S.round, ...d }); } catch {} };
+
+  // ---- Reload-Sicherung: der private Stand dieses Clients (Flotte, Schüsse, Phase, Runde) liegt im Hub-Speicher ----
+  const snapshot = () => {
+    const nt = S.nextT;
+    return {
+      round: S.round, phase: S.phase, placed: S.placed, myReady: S.myReady, foeReady: S.foeReady,
+      mine: S.mine, myGrid: S.myGrid, foeGrid: S.foeGrid, foeSunk: S.foeSunk,
+      turn: nt ? nt.turn : S.turn, chain: nt ? nt.chain : S.chain, lostAll: !!(nt && nt.over),
+      stats: S.stats, log: S.log, over: S.over, reveal: S.reveal || [],
+      pending: S.pending ? { x: S.pending.x, y: S.pending.y } : S.resq ? { x: S.resq.x, y: S.resq.y } : null,
+    };
+  };
+  function save() { if (HUB && !dead && NET.persist) { try { NET.persist(snapshot()); } catch {} } }
+  function restore(sn) {
+    S.round = sn.round; S.foeReady = !!sn.foeReady;
+    if (sn.phase === "setup") {
+      enterSetup(); S.round = sn.round; S.placed = sn.placed || []; S.myReady = !!sn.myReady; S.foeReady = !!sn.foeReady;
+      paintShips(); renderDock();
+      if (S.myReady) S.resend = () => { net("ready"); maybeStart(); };
+      return;
+    }
+    enterSetup(); S.round = sn.round; S.placed = sn.placed || [];      // enterBattle baut auf dem Aufstell-Brett auf
+    enterBattle(sn.turn);
+    S.mine = sn.mine; S.myGrid = sn.myGrid; S.foeGrid = sn.foeGrid; S.foeSunk = sn.foeSunk || []; S.chain = !!sn.chain;
+    S.stats = sn.stats; S.log = sn.log || []; S.reveal = sn.reveal || [];
+    boardMine.clearMarks(); boardMine.setShips(S.mine);
+    for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) { if (S.myGrid[y][x]) boardMine.mark(x, y, S.myGrid[y][x]); if (S.foeGrid[y][x]) boardFoe.mark(x, y, S.foeGrid[y][x]); }
+    for (const q of S.mine) if (q.sunk) boardMine.sunkMarks(q);
+    for (const q of S.foeSunk) { boardFoe.addShip({ ...q, sunk: true }, ""); boardFoe.sunkMarks(q); }
+    if (sn.phase === "over") {
+      S.phase = "over"; S.over = sn.over; revealFoe(S.reveal); S.overOpen = true; renderOver();
+    } else if (sn.lostAll || S.mine.every((q) => q.sunk)) {
+      finish(false, `${foeName()} hat deine Flotte versenkt.`);
+    } else if (sn.pending) {
+      S.turn = "me"; S.busy = true; S.pending = { x: sn.pending.x, y: sn.pending.y, lockP: Promise.resolve() };
+      S.resend = () => net("shot", { x: sn.pending.x, y: sn.pending.y });
+    }
+    renderFleets(); renderLog(); renderTurn(); renderAim(); applyHide();
+  }
   function maybeStart() {
     if (!HUB || S.phase !== "setup" || !S.myReady || !S.foeReady || !NET.isHost) return;
     const first = Math.random() < 0.5 ? "me" : "foe";
@@ -884,10 +923,12 @@ window.createBattleship = (env = {}) => {
     if (S.turn !== "foe" || S.busy) { S.inbox.push(d); return; }    // der Gegner war schneller als meine Animation → gleich dran
     const rd = S.round; S.busy = true;
     const res = applyShot(S.mine, S.myGrid, x, y), over = S.mine.every((s) => s.sunk);
+    S.nextT = { turn: res.r !== "miss" ? "foe" : "me", chain: res.r !== "miss", over };   // Stand nach der Animation (für einen Reload mittendrin)
     net("res", { x, y, k: res.r, ship: res.ship, over, fleet: over ? S.mine.map(pub) : undefined });
+    save();
     const ok = await playShot("foe", x, y, res, boardMine.lock(x, y), rd);
     if (!ok) return;
-    S.busy = false;
+    S.busy = false; S.nextT = null;
     if (over) { finish(false, `${foeName()} hat deine Flotte versenkt.`); return; }
     if (res.r !== "miss") { S.chain = true; renderTurn(); drainInbox(); return; }       // Gegner trifft → er schießt nochmal
     S.chain = false; S.turn = "me"; renderTurn(); renderAim();
@@ -896,7 +937,7 @@ window.createBattleship = (env = {}) => {
   async function onRes({ x, y, k: r, ship, over, fleet }) {
     const p = S.pending;
     if (S.phase !== "battle" || !p || p.x !== x || p.y !== y || !["miss", "hit", "sunk"].includes(r)) return;
-    S.pending = null;
+    S.pending = null; S.resq = { x, y };
     const res = { r, ship: r === "sunk" && ship && FLEET.some((q) => q.id === ship.id) ? pub(ship) : undefined, over: !!over };
     if (r === "sunk" && !res.ship) res.r = "hit";
     S.reveal = Array.isArray(fleet) ? fleet.filter((s) => FLEET.some((q) => q.id === s.id) && Number.isInteger(s.x) && Number.isInteger(s.y)).map(pub) : [];
@@ -916,10 +957,20 @@ window.createBattleship = (env = {}) => {
     NET.onEvent("players", () => { if (S.phase === "setup") renderDock(); });
   }
 
-  enterSetup();
+  const savedSnap = HUB && NET.resumed && NET.persisted ? NET.persisted() : null;
+  if (savedSnap && Number.isInteger(savedSnap.round) && savedSnap.phase) { try { restore(savedSnap); } catch (e) { console.error(e); enterSetup(); } }
+  else enterSetup();
+  if (HUB) {
+    save();
+    const saveT = setInterval(save, 800); cleanups.push(() => clearInterval(saveT));
+    window.addEventListener("pagehide", save); cleanups.push(() => window.removeEventListener("pagehide", save));
+  }
 
   return {
-    go() { S.live = true; if (S.phase === "setup") renderDock(); },
+    go() {
+      S.live = true; if (S.phase === "setup") renderDock();
+      if (S.resend) { const f = S.resend; S.resend = null; f(); }
+    },
     startSolo() { S.round++; enterSetup(); },
     confirmAbort() { return S.phase !== "battle" || confirm("Aktuelles Spiel abbrechen?"); },
     destroy() {

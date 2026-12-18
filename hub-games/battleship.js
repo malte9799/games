@@ -26,7 +26,16 @@ function makeNet(ctx) {
   const nonce = Math.random().toString(36).slice(2, 8);
   let off = 0;                         // Rundenversatz zwischen eigenem Spiel und Leitung
   let curR = null;                     // aktuelle Runde im Rahmen des eigenen Spiels
-  let aligned = !ctx.resumed, held = [], lostTimer = 0, lastAlign = null;
+  const saved = ctx.resumed && ctx.persisted ? ctx.persisted() : null;
+  const restored = !!(saved && saved.g);        // der Spielstand ließ sich wiederherstellen → kein "lost"/Revanche nötig
+  let snap = null;
+  if (restored) {
+    off = Number.isInteger(saved.off) ? saved.off : 0;
+    curR = typeof saved.curR === "number" ? saved.curR : null;
+    for (const [k, w] of saved.res || []) resCache.set(k, w);
+  }
+  const writeP = () => { if (ctx.persist) { try { ctx.persist({ g: snap, off, curR, res: [...resCache] }); } catch {} } };
+  let aligned = !ctx.resumed || restored, held = [], lostTimer = 0, lastAlign = null;
 
   const wireSend = (wire) => { try { return ctx.send("bs", wire); } catch { return false; } };
   const track = (r) => { if (typeof r === "number" && (curR === null || r > curR)) curR = r; };
@@ -45,7 +54,7 @@ function makeNet(ctx) {
     if (d.t === "ready") retry("ready", wire);
     else if (d.t === "start") { stopRetry("ready"); retry("start", wire); }
     else if (d.t === "shot") retry("shot", wire);
-    else if (d.t === "res") resCache.set(`${wire.r}:${d.x}:${d.y}`, wire);
+    else if (d.t === "res") { resCache.set(`${wire.r}:${d.x}:${d.y}`, wire); writeP(); }
     else if (d.t === "rematch") { resetAll(); curR = d.r + 1; }
     return wireSend(wire);
   }
@@ -87,6 +96,8 @@ function makeNet(ctx) {
   }
 
   const net = Object.create(ctx);
+  net.persist = (g) => { snap = g; writeP(); };            // das Spiel sichert hier seinen Stand
+  net.persisted = () => (restored ? saved.g : null);
   net.send = (type, data, to) => {
     if (type !== "bs") return ctx.send(type, data, to);
     if (!aligned) { held.push(data); return true; }

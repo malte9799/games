@@ -314,7 +314,9 @@ export default {
     }
     const phases = ["wait", "countdown", "run", "over"];
     function sendState() {
-      ctx.send("state", { ph: phases.indexOf(phase), pl: +pl.toFixed(2), rd: round, sd: seed, sl: slots, cr: craters.slice(-400), w: +wind.toFixed(1), wn: winner === null ? -2 : winner, k: tanks.map(snapTank) });
+      const st = { ph: phases.indexOf(phase), pl: +pl.toFixed(2), rd: round, sd: seed, sl: slots, cr: craters.slice(-400), w: +wind.toFixed(1), wn: winner === null ? -2 : winner, k: tanks.map(snapTank) };
+      ctx.send("state", st);
+      if (ctx.isHost && ctx.persist) { try { ctx.persist({ st }); } catch (e) { /* storage */ } }   // a reloaded host continues from here
     }
     function sendTick() {
       ctx.send("tick", { ph: phases.indexOf(phase), pl: +pl.toFixed(2), w: +wind.toFixed(1), wn: winner === null ? -2 : winner, k: tanks.map(snapTank) });
@@ -330,8 +332,9 @@ export default {
     }
     function fromHost(from) { return from === ctx.hostId; }
 
-    ctx.onMessage("state", ({ from, data: d }) => {
-      if (!fromHost(from) || !d || !Array.isArray(d.k)) return;
+    ctx.onMessage("state", ({ from, data: d }) => { if (fromHost(from)) applyState(d); });
+    function applyState(d) {
+      if (!d || !Array.isArray(d.k)) return;
       gotState = true;
       const sd = num(d.sd, 0, 4294967295, 1) >>> 0, sl = Array.isArray(d.sl) ? d.sl.slice(0, 8).map((v) => num(v, 0, W, W / 2)) : [];
       const cr = Array.isArray(d.cr) ? d.cr.slice(-400).map((c) => [num(c[0], -200, W + 200), num(c[1], -200, H + 200), num(c[2], 5, 120, 20)]) : [];
@@ -343,7 +346,7 @@ export default {
       d.k.forEach((a, i) => tanks[i] && readTank(tanks[i], a, newRoundNow || !!fresh));
       setPhase(d.ph, d.pl, num(d.wn, -2, 9, -2) | 0);
       if (newRoundNow && me) { me.intent.wpn = 0; me.elev = 0.75; setFace(me, me.x < W / 2 ? 1 : -1); setElev(me, 0.75); }
-    });
+    }
     ctx.onMessage("tick", ({ from, data: d }) => {
       if (!fromHost(from) || !gotState || !d || !Array.isArray(d.k)) return;
       d.k.forEach((a, i) => tanks[i] && readTank(tanks[i], a, false));
@@ -791,7 +794,9 @@ export default {
       resync(to) { if (isHost()) ctx.send("state", snapshotForSend(), to); },
       go() {
         started = true;
-        if (isHost()) { if (phase === "wait") newRound(); }
+        const q = ctx.resumed && isHost() && ctx.persisted ? ctx.persisted() : null;
+        if (q && q.st && phase === "wait") { applyState(q.st); wasHost = false; sendState(); }   // reloaded host: same round, wins and kills kept
+        else if (isHost()) { if (phase === "wait") newRound(); }
         else {
           const ask = () => { if (!gotState) ctx.send("hello", null, ctx.hostId); };
           ask(); hello = setInterval(() => { if (gotState) { clearInterval(hello); hello = 0; } else ask(); }, 1200);

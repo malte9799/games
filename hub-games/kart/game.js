@@ -315,7 +315,7 @@ export async function createKart(env) {
   const pushSel = () => net && isHost() && net.send("sel", { t: sel.track, l: sel.laps, r: sel.rseed });
 
   function showMenu() {
-    phase = "menu"; resultShown = false; resEl.hidden = true; hud.hidden = true; center.hidden = true; items.clear(); world && world.clearItems();
+    phase = "menu"; savePers(); resultShown = false; resEl.hidden = true; hud.hidden = true; center.hidden = true; items.clear(); world && world.clearItems();
     sfx.engine(0, 0, false);
     loadWorld(); parkOnGrid(); renderMenu();
   }
@@ -329,6 +329,7 @@ export async function createKart(env) {
   }
   function beginRace(m) {
     if (destroyed) return;
+    restored = false;
     sel = { track: clamp(m.t | 0, 0, TRACKS.length), laps: LAPS.includes(m.l) ? m.l : 3, rseed: m.r >>> 0 };
     rid = m.id; lastBegin = { t: m.t, l: m.l, r: m.r, id: m.id };
     loadWorld();
@@ -348,10 +349,26 @@ export async function createKart(env) {
     cdShown = 4;
     if (m.e > 0) {                           // joined a running race (reconnect): no countdown, continue at the race clock
       cd = 0; phase = "race"; raceT = +m.e || 0; lapStart = raceT; center.innerHTML = "";
+      if (pers && pers.lb && pers.lb.id === m.id) { restorePers(pers); restored = true; }
     }
+    pers = null; savePers();
   }
-  let cdShown = 4, lastBegin = null;
-  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
+  let cdShown = 4, lastBegin = null, restored = false;
+  // eigener Rennfortschritt: überlebt einen Reload (hub ctx.persist) – Runde, Ziel, Item, Position, letzter "begin"
+  let pers = net && net.persisted ? net.persisted() : null;
+  const savePers = () => {
+    if (!net || !net.persist) return;
+    try {
+      if (!lastBegin || phase === "menu") { net.persist({ lb: null }); return; }
+      net.persist({ lb: lastBegin, laps: lapsDone, ls: lapStart, bl: bestLap < Infinity ? bestLap : 0, fin: finished, ft: finT, it: item, ic: itemCount, rt: raceT, at: Date.now(), x: me.x, z: me.z, yw: me.yaw, pr: me.prog });
+    } catch (e) { /* storage */ }
+  };
+  function restorePers(q) {
+    lapsDone = q.laps | 0; lapStart = +q.ls || 0; bestLap = q.bl > 0 ? q.bl : Infinity; item = q.it || null; itemCount = q.ic | 0;
+    if (Number.isFinite(q.x) && Number.isFinite(q.z)) { me.x = q.x; me.z = q.z; me.yaw = q.yw || 0; me.vx = me.vz = 0; initProg(me); if (Number.isFinite(q.pr)) me.prog = q.pr; }
+    if (q.fin) { finished = true; finT = +q.ft || 0; results.set(meId, finT); firstFinAt = performance.now(); }
+  }
+  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race" || phase === "done")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
   function countdownTick() {
     const n = Math.ceil(cd - 0.4);           // 3,2,1 bis zum GO bei cd = 0.4 … dann 0
     if (cd > 0.4) {
@@ -487,6 +504,15 @@ export async function createKart(env) {
   if (net) {
     offs.push(net.onMessage("sel", ({ data }) => { if (phase !== "menu" || isHost() || !data) return; sel = { track: clamp(data.t | 0, 0, TRACKS.length), laps: LAPS.includes(data.l) ? data.l : 3, rseed: data.r >>> 0 }; loadWorld(); renderMenu(); }));
     offs.push(net.onMessage("begin", ({ data }) => { if (!data || data.id === rid) return; beginRace(data); }));
+    offs.push(net.onMessage("rest", ({ data, from }) => {      // host: what it knows about the finished karts / my own last position (a reload lost it)
+      if (from !== net.hostId || !data || phase === "menu") return;
+      for (const [id, t] of data.res || []) { const r = rem.get(id); if (r && t > 0) { r.finT = t; results.set(id, t); if (!firstFinAt) firstFinAt = performance.now(); } }
+      if (data.me && !restored && me && phase === "race") {
+        const [x, z, yw, pr, ft] = data.me; restored = true;
+        me.x = x; me.z = z; me.yaw = yw; me.vx = me.vz = 0; initProg(me); me.prog = pr; lapsDone = Math.max(0, Math.floor(pr / track.L));
+        if (ft > 0 && !finished) { finished = true; finT = ft; results.set(meId, ft); firstFinAt = performance.now(); }
+      }
+    }));
     offs.push(net.onMessage("menu", () => { if (phase !== "menu") showMenu(); }));
     offs.push(net.onMessage("k", ({ data, from }) => {
       const r = rem.get(from); if (!r || !Array.isArray(data)) return;
@@ -520,10 +546,10 @@ export async function createKart(env) {
     if (done > lapsDone && !finished) {
       const lapT = raceT - lapStart; lapStart = raceT;
       if (lapT < bestLap) bestLap = lapT;
-      lapsDone = done;
+      lapsDone = done; savePers();
       if (lapsDone >= laps) {
         finished = true; finT = raceT; results.set(meId, finT); if (!firstFinAt) firstFinAt = performance.now();
-        net && net.send("fin", { t: +finT.toFixed(3) });
+        net && net.send("fin", { t: +finT.toFixed(3) }); savePers();
         sfx.fin();
         const key = bestKey(spec.id === "zufall" ? "zufall" + spec.seed : spec.id, laps);
         const prev = store.get(key, 0);
@@ -651,6 +677,7 @@ export async function createKart(env) {
     } else {
       me.events.length = 0;
     }
+    if (net && sendN % 50 === 49 && (phase === "race" || phase === "done")) savePers();
     if (++sendN % SEND_EVERY === 0 && net && (phase === "race" || phase === "done")) {
       const flags = (me.drift < 0 ? 1 : 0) | (me.drift > 0 ? 2 : 0) | (me.boostT > 0 ? 4 : 0) | (me.spinT > 0 ? 8 : 0) | (me.starT > 0 ? 16 : 0) | (finished ? 32 : 0) | (me.offroad ? 64 : 0) | (me.driftLvl << 7) | (rescue ? 512 : 0);
       const r2 = (v) => Math.round(v * 100) / 100;
@@ -803,8 +830,22 @@ export async function createKart(env) {
   if (!env.manual) raf = requestAnimationFrame(frame);
 
   return {
-    go() { if (net && isHost()) pushSel(); },
-    resync(to) { sendBegin(to); if (phase === "menu") pushSel(); },
+    go() {
+      if (!net || !isHost()) return;
+      if (net.resumed && pers && pers.lb) {            // reloaded host: back into the race the guests are still driving
+        const e = Math.max(0.1, (+pers.rt || 0) + (Date.now() - (pers.at || Date.now())) / 1000);
+        beginRace({ ...pers.lb, e }); sendBegin(); return;
+      }
+      pushSel();
+    },
+    resync(to) {
+      sendBegin(to); if (phase === "menu") pushSel();
+      if (net && isHost() && phase !== "menu") {
+        const res = [...rem.values()].filter((k) => k.finT < Infinity).map((k) => [k.id, k.finT]); if (finished) res.push([meId, finT]);
+        const one = (id, r) => net.send("rest", { res, me: r && r.seen ? [r.x, r.z, r.yaw, r.prog, r.finT < Infinity ? r.finT : 0] : null }, id);
+        if (to) one(to, rem.get(to)); else for (const r of rem.values()) one(r.id, r);
+      }
+    },
     menu: showMenu,
     destroy() {
       destroyed = true; cancelAnimationFrame(raf);

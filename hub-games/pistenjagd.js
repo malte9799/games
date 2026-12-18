@@ -21,6 +21,9 @@ export default {
           onEvent: (ev, fn) => ctx.onEvent(ev, fn),
           get isHost() { return !!ctx.isHost; },
           get hostId() { return ctx.hostId; },
+          get resumed() { return !!ctx.resumed; },
+          persist: (d) => ctx.persist && ctx.persist(d),
+          persisted: () => (ctx.persisted ? ctx.persisted() : null),
         },
       });
     } catch (e) {

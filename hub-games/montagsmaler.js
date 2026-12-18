@@ -845,6 +845,7 @@ export default {
     let roundTimer = null;
     let pickTimer = null;
     let advanceTimer = null;
+    let roundDl = 0, pickDl = 0, advanceDl = 0;   // absolute Fristen (ms), damit ein neu geladener Host die Timer wieder aufsetzen kann
     let hostActive = ctx.isHost;
     const gone = new Set();   // Spieler, die endgültig gegangen sind
 
@@ -859,6 +860,37 @@ export default {
       for (const t of [roundTimer, pickTimer, advanceTimer]) { if (t) { clearInterval(t); clearTimeout(t); timers.delete(t); } }
       roundTimer = pickTimer = advanceTimer = null;
     };
+    // Host: gesamten Spielzustand für einen Reload dieses Tabs sichern
+    function persistHost() {
+      if (!ctx.isHost || !ctx.persist) return;
+      try { ctx.persist({ mm: 1, config, st, roundDl, pickDl, advanceDl }); } catch {}
+    }
+    function startRoundTimer() {
+      if (roundTimer) { clearInterval(roundTimer); timers.delete(roundTimer); }
+      roundTimer = every(() => {
+        st.timeLeft = Math.max(0, Math.ceil((roundDl - Date.now()) / 1000));
+        if (st.timeLeft <= 0) {
+          clearInterval(roundTimer);
+          hostEndRound("time");
+        } else {
+          ctx.send("timer_tick", { timeLeft: st.timeLeft });
+          const tEl = mmWrap.querySelector(".mm-timer span");
+          if (tEl) tEl.textContent = `${st.timeLeft}s`;
+          const tBox = mmWrap.querySelector(".mm-timer");
+          if (tBox) tBox.classList.toggle("urgent", st.timeLeft <= 10);
+          persistHost();
+        }
+      }, 1000);
+    }
+    function startPickTimer(ms) {
+      pickTimer = later(() => {
+        pickTimer = null;
+        if (st.phase === "pick" && !st.secretWord) hostWordChosen(st.wordChoices[0]);
+      }, ms);
+    }
+    function startAdvanceTimer(ms) {
+      advanceTimer = later(() => { advanceTimer = null; hostAdvanceTurn(); }, ms);
+    }
 
     function hostStartGame() {
       if (!ctx.isHost) return;
@@ -902,14 +934,12 @@ export default {
         text: `✏️ ${activePlayer.name} ist an der Reihe und wählt einen Begriff...`,
       });
 
+      roundDl = 0; advanceDl = 0;
+      pickDl = Date.now() + 15000;
       broadcastFullState();
 
       // Timeout falls der Zeichner nicht wählt: nach 15s erstes Wort nehmen
-      pickTimer = later(() => {
-        if (st.phase === "pick" && !st.secretWord) {
-          hostWordChosen(st.wordChoices[0]);
-        }
-      }, 15000);
+      startPickTimer(15000);
     }
 
     function hostWordChosen(word) {
@@ -920,20 +950,13 @@ export default {
       st.timeLeft = config.duration;
       st.actions = [];
       resetCanvas();
+      pickDl = 0;
+      roundDl = Date.now() + config.duration * 1000;
 
       broadcastFullState();
 
       // Timer starten
-      if (roundTimer) clearInterval(roundTimer);
-      roundTimer = every(() => {
-        st.timeLeft--;
-        if (st.timeLeft <= 0) {
-          clearInterval(roundTimer);
-          hostEndRound("time");
-        } else {
-          ctx.send("timer_tick", { timeLeft: st.timeLeft });
-        }
-      }, 1000);
+      startRoundTimer();
     }
 
     function hostProcessGuess(playerId, text) {
@@ -964,6 +987,7 @@ export default {
           name: pName,
         });
 
+        persistHost();
         // Bestätigung an alle
         ctx.send("guess_correct", {
           playerId,
@@ -988,6 +1012,7 @@ export default {
           name: pName,
           text,
         });
+        persistHost();
 
         // "Nah dran"-Prüfung
         if (isNearGuess(text, st.secretWord)) {
@@ -1009,6 +1034,8 @@ export default {
       if (roundTimer) { clearInterval(roundTimer); timers.delete(roundTimer); roundTimer = null; }
       if (pickTimer) { clearTimeout(pickTimer); timers.delete(pickTimer); pickTimer = null; }
       st.phase = "round_end";
+      roundDl = 0; pickDl = 0;
+      advanceDl = Date.now() + 5000;
 
       st.chat.push({
         kind: "system",
@@ -1021,10 +1048,7 @@ export default {
 
       // Nächste Runde vorbereiten
       if (advanceTimer) { clearTimeout(advanceTimer); timers.delete(advanceTimer); }
-      advanceTimer = later(() => {
-        advanceTimer = null;
-        hostAdvanceTurn();
-      }, 5000);
+      startAdvanceTimer(5000);
     }
 
     function hostAdvanceTurn() {
@@ -1095,6 +1119,7 @@ export default {
     }
 
     function broadcastFullState() {
+      persistHost();
       sendFullState();
       render();
     }
@@ -1106,7 +1131,8 @@ export default {
       st.chat.push({ kind: "system", text: "🔁 Der Gastgeber hat gewechselt – die Runde startet neu." });
       if (st.phase === "round_end") {
         broadcastFullState();
-        advanceTimer = later(() => { advanceTimer = null; hostAdvanceTurn(); }, 3000);
+        advanceDl = Date.now() + 3000;
+        startAdvanceTimer(3000);
       } else {
         hostStartTurn();
       }
@@ -1156,6 +1182,7 @@ export default {
       if (!data || from !== st.currentDrawer) return;
       st.actions.push(data);
       renderAction(data);
+      if (ctx.isHost) persistHost();
     });
 
     ctx.onMessage("draw_stream", ({ data, from }) => {
@@ -1175,6 +1202,7 @@ export default {
       if (st.actions.length > 0) {
         st.actions.pop();
         replayAllActions();
+        if (ctx.isHost) persistHost();
       }
     });
 
@@ -1242,10 +1270,54 @@ export default {
       render();
     });
 
+    // Host nach Reload: eigenen gesicherten Zustand übernehmen und die laufende Runde weiterführen
+    function hostRestore(p) {
+      clearHostTimers();
+      config = p.config || config;
+      Object.assign(st, p.st);
+      roundDl = p.roundDl || 0; pickDl = p.pickDl || 0; advanceDl = p.advanceDl || 0;
+      for (const pl of ctx.players) if (st.scores[pl.id] == null) st.scores[pl.id] = 0;
+      replayAllActions();
+      const now = Date.now();
+      if (st.phase === "drawing" && roundDl) {
+        st.timeLeft = Math.max(0, Math.ceil((roundDl - now) / 1000));
+        if (st.timeLeft <= 0) { broadcastFullState(); hostEndRound("time"); return; }
+        startRoundTimer();
+      } else if (st.phase === "pick") {
+        startPickTimer(Math.max(1000, pickDl - now));
+      } else if (st.phase === "round_end") {
+        startAdvanceTimer(Math.max(1000, advanceDl - now));
+      }
+      broadcastFullState();
+    }
+    // Fallback ohne gesicherten Zustand: ein Gast liefert seinen letzten Stand, dann übernimmt der Host wie nach einem Wechsel
+    let restoreWait = null;
+    ctx.onMessage("restore_req", ({ from }) => {
+      if (ctx.isHost || from !== ctx.hostId) return;
+      ctx.send("restore_rep", { config, phase: st.phase, scores: st.scores, turnIdx: st.turnIdx, roundNum: st.roundNum,
+        currentDrawer: st.currentDrawer, wordChoices: [], secretWord: st.secretWord, timeLeft: st.timeLeft,
+        guessedIds: st.guessedIds, chat: st.chat, actions: st.actions }, from);
+    });
+    ctx.onMessage("restore_rep", ({ data }) => {
+      if (!restoreWait || !ctx.isHost || !data) return;
+      clearTimeout(restoreWait); restoreWait = null;
+      config = data.config || config;
+      for (const k of ["phase", "scores", "turnIdx", "roundNum", "currentDrawer", "wordChoices", "secretWord", "timeLeft", "guessedIds", "chat", "actions"]) st[k] = data[k];
+      replayAllActions();
+      hostTakeOver();
+    });
+
     render();
 
     return {
       go() {
+        if (ctx.resumed && ctx.isHost && st.phase === "setup") {
+          const p = ctx.persisted && ctx.persisted();
+          if (p && p.mm && p.st) { hostRestore(p); return; }
+          restoreWait = setTimeout(() => { restoreWait = null; }, 4000);
+          timers.add(restoreWait);
+          ctx.send("restore_req", {});
+        }
         render();
       },
       // Host: Gast ist (wieder) dabei -> vollständiger Zustand inkl. Zeichnung; ohne Ziel an alle

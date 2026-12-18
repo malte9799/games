@@ -285,7 +285,7 @@ export async function createPiste(env) {
   const pushSel = () => net && isHost() && net.send("sel", { s: sel.slope, r: sel.rseed, b: sel.bots ? 1 : 0 });
 
   function showMenu() {
-    phase = "menu"; resultShown = false; resEl.hidden = true; hud.hidden = true; center.hidden = true;
+    phase = "menu"; savePers(); resultShown = false; resEl.hidden = true; hud.hidden = true; center.hidden = true;
     botCount = 0; loadWorld(); buildRiders(); world.clearItems(); items.clear(); ices = []; world.resetBoxes(); Object.assign(myInv, { item: null, count: 0, rolling: 0 }); renderMenu();
   }
 
@@ -298,6 +298,7 @@ export async function createPiste(env) {
   }
   function beginRace(m) {
     if (destroyed) return;
+    restored = false;
     sel.slope = clamp(m.s | 0, 0, SLOPES.length); sel.rseed = m.r >>> 0;
     rid = m.id; lastBegin = { s: m.s, r: m.r, id: m.id, bots: m.bots };
     botCount = clamp(m.bots | 0, 0, MAX_RIDERS);
@@ -317,10 +318,29 @@ export async function createPiste(env) {
     buildProgress();
     if (m.e > 0) {                           // joined a running race (reconnect): no countdown, continue at the race clock
       cd = 0; phase = "race"; raceT = +m.e || 0; center.innerHTML = "";
+      if (pers && pers.lb && pers.lb.id === m.id) { restorePers(pers); restored = true; }
     }
+    pers = null; savePers();
   }
-  let cdShown = 4, lastBegin = null;
-  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
+  let cdShown = 4, lastBegin = null, restored = false;
+  // eigener Rennfortschritt (+ Bots des Hosts): überlebt einen Reload (hub ctx.persist)
+  let pers = net && net.persisted ? net.persisted() : null;
+  const savePers = () => {
+    if (!net || !net.persist) return;
+    try {
+      if (!lastBegin || phase === "menu" || !me) { net.persist({ lb: null }); return; }
+      const rd = (k) => [k.x, k.z, k.y, k.yaw, k.vx, k.vz].map((v) => Math.round(v * 100) / 100);
+      net.persist({ lb: lastBegin, fin: finished, ft: finT, it: myInv.item, ic: myInv.count, rt: raceT, at: Date.now(), me: rd(me), bots: bots.map((b) => [b.id, b.fin < Infinity ? b.fin : 0, ...rd(b.k)]) });
+    } catch (e) { /* storage */ }
+  };
+  const putRider = (k, a) => { if (a.every(Number.isFinite)) { [k.x, k.z, k.y, k.yaw, k.vx, k.vz] = a; k.lastG = k.y; } };
+  function restorePers(q) {
+    myInv.item = q.it || null; myInv.count = q.ic | 0;
+    if (q.me) putRider(me, q.me);
+    if (q.fin) { finished = true; finT = +q.ft || 0; results.set(meId, finT); firstFinAt = performance.now(); }
+    for (const [id, f, ...a] of q.bots || []) { const b = bots.find((x) => x.id === id); if (!b) continue; putRider(b.k, a); if (f > 0) { b.fin = f; results.set(id, f); } }
+  }
+  const sendBegin = (to) => { if (net && isHost() && lastBegin && (phase === "countdown" || phase === "race" || phase === "done")) net.send("begin", { ...lastBegin, e: phase === "race" ? Math.max(0.1, raceT) : 0 }, to); };
   function countdownTick() {
     const n = Math.ceil(cd - 0.4);
     if (cd > 0.4 && n !== cdShown && n >= 1 && n <= 3) { cdShown = n; center.innerHTML = `<div class="pj-count">${n}</div>`; }
@@ -366,6 +386,14 @@ export async function createPiste(env) {
     offs.push(net.onMessage("b", ({ data }) => {
       if (isHost() || !Array.isArray(data)) return;
       for (const row of data) { if (!Array.isArray(row)) continue; const r = rem.get("bot" + (row[0] | 0)); if (r && r.bot) applyRemote(r, row.slice(1)); }
+    }));
+    offs.push(net.onMessage("rest", ({ data, from }) => {      // host: finished riders + my own last position (a reload lost it)
+      if (from !== net.hostId || !data || phase === "menu") return;
+      for (const [id, t] of data.res || []) { const r = rem.get(id); if (r && t > 0) { r.finT = t; results.set(id, t); if (!firstFinAt) firstFinAt = performance.now(); } }
+      if (data.me && !restored && me && phase === "race") {
+        const [x, z, y, yw, ft] = data.me; restored = true; putRider(me, [x, z, y, yw, 0, 0]);
+        if (ft > 0 && !finished) { finished = true; finT = ft; results.set(meId, ft); firstFinAt = performance.now(); }
+      }
     }));
     offs.push(net.onMessage("fin", ({ data, from }) => {
       if (!data) return;
@@ -535,7 +563,7 @@ export async function createPiste(env) {
   // ---------- Ziel / Ergebnis ----------
   function finishMe() {
     finished = true; finT = raceT; results.set(meId, finT); if (!firstFinAt) firstFinAt = performance.now();
-    net && net.send("fin", { t: +finT.toFixed(3) });
+    net && net.send("fin", { t: +finT.toFixed(3) }); savePers();
     if (solo) {
       const key = bestKey(spec);
       if (!prevBest || finT < prevBest) { store.set(key, +finT.toFixed(3)); recordNew = true; }
@@ -646,6 +674,7 @@ export async function createPiste(env) {
       itemHits(k, b.id);
       if (!fin && k.z >= course.L) { b.fin = raceT; results.set(b.id, raceT); if (!firstFinAt) firstFinAt = performance.now(); net && net.send("fin", { t: +raceT.toFixed(3), id: b.id }); }
     }
+    if (net && sendN % 50 === 49 && (phase === "race" || phase === "done")) savePers();
     if (++sendN % SEND_EVERY === 0 && net) {
       net.send("k", pack(me, myFlags(me, finished, myGear)));
       if (bots.length && isHost()) net.send("b", bots.map((b) => [b.idx - players.length, ...pack(b.k, myFlags(b.k, b.fin < Infinity, b.gear))]));
@@ -781,8 +810,24 @@ export async function createPiste(env) {
   raf = requestAnimationFrame(frame);
 
   return {
-    go() { if (net) { net.send("gear", { g: myGear }); if (isHost()) pushSel(); } },
-    resync(to) { sendBegin(to); if (phase === "menu") pushSel(); },
+    go() {
+      if (!net) return;
+      net.send("gear", { g: myGear });
+      if (!isHost()) return;
+      if (net.resumed && pers && pers.lb) {            // reloaded host: back into the race, bots restored from the saved state
+        const e = Math.max(0.1, (+pers.rt || 0) + (Date.now() - (pers.at || Date.now())) / 1000);
+        beginRace({ ...pers.lb, e }); sendBegin(); return;
+      }
+      pushSel();
+    },
+    resync(to) {
+      sendBegin(to); if (phase === "menu") pushSel();
+      if (net && isHost() && phase !== "menu") {
+        const res = [...rem.values()].filter((k) => k.finT < Infinity).map((k) => [k.id, k.finT]).concat(bots.filter((b) => b.fin < Infinity).map((b) => [b.id, b.fin])); if (finished) res.push([meId, finT]);
+        const one = (id, r) => net.send("rest", { res, me: r && r.seen && !r.bot ? [r.x, r.z, r.y, r.yaw, r.finT < Infinity ? r.finT : 0] : null }, id);
+        if (to) one(to, rem.get(to)); else for (const r of rem.values()) if (!r.bot) one(r.id, r);
+      }
+    },
     menu() { if (isHost()) { net && net.send("menu", {}); showMenu(); } },
     destroy() {
       destroyed = true; cancelAnimationFrame(raf);

@@ -585,7 +585,10 @@ export default {
     const diceMemo = new Map();        // seat → current roll of this round (host only)
     let revealTimer = null;
 
-    const push = () => { ctx.send("state", st); paintDOM(); };
+    const push = () => {
+      if (ctx.isHost) ctx.persist({ memo: [...diceMemo.entries()] });
+      ctx.send("state", st); paintDOM();
+    };
 
     // new turn for st.turn: automatic private roll, fresh reroll cups
     function beginTurn(stt) {
@@ -830,14 +833,28 @@ export default {
     let resumedHost = false;
     if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table, void the round in play
       const c = clean(ctx.cachedState(), ids);
-      if (c) { st = c; resumedHost = true; voidRound(); }
+      if (c) {
+        st = c; resumedHost = true;
+        const pd = ctx.persisted && ctx.persisted();
+        const memo = pd && Array.isArray(pd.memo) ? pd.memo.filter((e) => Array.isArray(e) && Array.isArray(e[1]) && e[1].length === 2) : null;
+        if (st.phase === "play" && memo && memo.length && memo.every(([k]) => k === 0 || k === 1)) {   // same round: the hidden rolls come back
+          for (const [k, d] of memo) diceMemo.set(k, d);
+          const d = diceMemo.get(st.turn);
+          if (d && st.seats[st.turn] === me()) { myDice = d; myDiceRound = st.rounds; }
+        } else voidRound();
+      }
     }
 
     paintDOM();
     setTimeout(() => { try { rootEl.focus({ preventScroll: true }); } catch {} }, 80);
 
     return {
-      go() { if (resumedHost && ctx.isHost) push(); else paintDOM(); },
+      go() {
+        if (resumedHost && ctx.isHost) {
+          push();
+          if (st.phase === "play") { const d = diceMemo.get(st.turn), id = st.seats[st.turn]; if (d && id !== me()) ctx.send("dice", { d, r: st.rounds }, id); }
+        } else paintDOM();
+      },
       resync(to) {                                               // public state + the private roll of the player on turn
         push();
         if (st.phase !== "play") return;

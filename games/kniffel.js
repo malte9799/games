@@ -1913,7 +1913,7 @@ const hubPlayers = () => NET.players.map((p) => ({ id: p.id, name: p.name }));
 function onNet(m, from) {
   if (!m || typeof m !== "object" || !from) return;
   if (m.t === "need") {                                   // somebody came back after a reload and asks where we are (any peer that knows the game may answer)
-    if (MP && MP.players.some((p) => p.id === from)) mpSend(mpSyncMsg(), from);
+    if (MP && MP.players.some((p) => p.id === from)) mpAnswer(from);
   } else if (m.t === "sync") {                            // the state of the running game: from the host, or (host reloaded) from a peer that kept it
     if (MP ? from !== NET.hostId || !mpDiffers(m) : from !== NET.hostId && !NET.isHost) return;
     if (!D.length) { inbox = [[m, from]]; return; }
@@ -1951,8 +1951,20 @@ function mpRematch() {
 }
 
 // whole state of the running game, for a player who reloaded the page
-const mpSyncMsg = () => ({ t: "sync", rules: MP.rules, turn: MP.turn, over: MP.over,
+// It also carries the turn in progress (dice values, held dice with their rack slot, rolls used), so a player who
+// reloads in the middle of a turn sees the same dice as everybody else and keeps the rolls that are left.
+const mpDiceNow = () => (!MP.over && G && G.rolls < 3
+  ? { rolls: G.rolls, d: D.map((d) => ({ v: d.v, h: d.held ? 1 : 0, s: d.slot, x: +d.mesh.position.x.toFixed(2) })) }
+  : null);
+const mpSyncMsg = () => ({ t: "sync", rules: MP.rules, turn: MP.turn, over: MP.over, dice: mpDiceNow(),
   players: MP.players.map((p) => ({ id: p.id, name: p.name, cells: p.cur.cells, yb: p.cur.yb })) });
+// answer a "need" / resync once the dice lie still: values of dice that are still rolling are not final yet
+function mpAnswer(to, n = 0) {
+  if (!MP || destroyed) return;
+  if (n < 20 && D.some((d) => d.state !== "rest")) { setTimeout(() => mpAnswer(to, n + 1), 300); return; }
+  mpSend(mpSyncMsg(), to);
+  if (myTurn()) mpSnap = "";                              // the roller also re-publishes where its dice lie
+}
 // does a snapshot of the host differ from what this client shows? (a client that missed a "pick" would reject every later message)
 const mpCount = (cells) => CATS.reduce((n, c) => n + (cells && cells[c] != null ? 1 : 0), 0);
 const mpDiffers = (m) => !Array.isArray(m.players) || !!m.over !== MP.over || (m.turn | 0) !== MP.turn ||
@@ -1986,7 +1998,14 @@ function mpStart(players, rid, snap) {
   applyRules(rr);
   applyDiceTheme(); placeDice(); setHover(-1);
   renderCard(); layout(); updateBar(); updateHUD(); refreshPicks();
-  if (snap) { sync(false); markColumn(); refreshPicks(); mpFinishCheck(); }
+  if (snap) {
+    const dz = snap.dice;                                 // a turn was in progress: put the dice where they lie for the others
+    if (!MP.over && dz && Array.isArray(dz.d) && dz.d.length === 5 && (dz.rolls | 0) < 3) {
+      applyDiceSnap(dz);
+      if (myTurn()) G.phase = "choose";                   // already rolled: hold, roll again or pick a field
+    }
+    sync(false); markColumn(); updateBar(); updateHUD(); refreshPicks(); mpFinishCheck();
+  }
   clearInterval(mpTimer); mpTimer = setInterval(mpTick, 300);
   const queued = inbox; inbox = [];
   for (const [m, from] of queued) onNet(m, from);
@@ -2380,7 +2399,7 @@ function destroy() {
   if (root) root.remove();
 }
 
-return { destroy, resync(to) { if (MP) mpSend(mpSyncMsg(), to); }, go() { hubReady = true; if (NET && NET.resumed && !MP) mpAskSync(); if (menuIsOpen()) menuRender(); } };
+return { destroy, resync(to) { if (MP) mpAnswer(to); }, go() { hubReady = true; if (NET && NET.resumed && !MP) mpAskSync(); if (menuIsOpen()) menuRender(); } };
 };
 
 if (!window.__KN_HUB__) window.createKniffel();
