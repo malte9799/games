@@ -89,7 +89,7 @@
   }
 
   function drawBoard(p, o) {
-    const { x, y, size, pos, flipped = false, selected = null, current = null, legal = [], last = null, anim = null } = o;
+    const { x, y, size, pos, flipped = false, selected = null, current = null, legal = [], last = null, anim = null, must = null } = o;
     const n = pos.n;
     const cell = size / n;
 
@@ -150,6 +150,17 @@
         p.fill(...PAL.lilac, 205);
         p.circle(cx, cy, r.cell * 0.2);
       }
+    }
+
+    if (must && must.length) {
+      p.noFill();
+      p.stroke(...PAL.sun, 230);
+      p.strokeWeight(Math.max(2, cell * 0.06));
+      for (const sq of must) {
+        const r = squareRect(x, y, size, sq, flipped, n);
+        p.rect(r.x + 2, r.y + 2, r.cell - 4, r.cell - 4, 0);
+      }
+      p.noStroke();
     }
 
     const hide = new Set();
@@ -395,7 +406,19 @@
         current = at;
       }
 
+      // pieces that must capture (compulsory capture), shown until one is picked
+      let must = null;
+      if (this.selected === null && !this.anim && this.canMove()) {
+        if (this._mustPos !== this.pos) {
+          this._mustPos = this.pos;
+          const ms = this.engine.legalMoves(this.pos);
+          this._must = ms.length && ms[0].captures.length ? [...new Set(ms.map((m) => m.from))] : null;
+        }
+        must = this._must;
+      }
+
       drawBoard(this.p, {
+        must,
         x: this.x,
         y: this.y,
         size: this.size,

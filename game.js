@@ -125,7 +125,7 @@ function _buildShell() {
            
            
             border-bottom: var(--border-w) solid var(--hairline);
-            padding: 10px 18px 12px;
+            padding: calc(10px + env(safe-area-inset-top)) calc(18px + env(safe-area-inset-right)) 12px calc(18px + env(safe-area-inset-left));
             display: flex;
             flex-direction: column;
             gap: 6px;
@@ -151,7 +151,7 @@ function _buildShell() {
             pointer-events: auto;
           }
        </style>
-       <div id="canvas-wrap" class="fs" style="width:100vw;height:100vh;position:fixed;inset:0;z-index:0"></div>
+       <div id="canvas-wrap" class="fs" style="width:100vw;height:100vh;height:100dvh;position:fixed;inset:0;z-index:0"></div>
 <div id="ui-overlay" style="position:fixed">
            <div style="display:flex;flex-direction:column;gap:4px">
              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
@@ -160,11 +160,11 @@ function _buildShell() {
                  <select id="preset-select">${_presetOptionsHTML()}</select>
                </div>
                <div class="row tight" style="margin:0;flex-wrap:wrap">${_buttonsHTML()}</div>
-               <span id="status-text" style="font-size:14px;font-weight:500;color:var(--muted);margin-left:auto;font-variant-numeric:tabular-nums"></span>
+               <span id="status-text" role="status" aria-live="polite" style="font-size:14px;font-weight:500;color:var(--muted);margin-left:auto;font-variant-numeric:tabular-nums"></span>
              </div>
              <h2 style="font-size:15px;color:var(--ink);margin:0;font-family:var(--font-display);font-weight:var(--title-weight);letter-spacing:var(--title-tracking);text-transform:var(--title-transform)">${_cfg.title}</h2>
            </div>
-           <div class="hint-note" id="note" style="margin:0"></div>
+           <div class="hint-note" id="note" role="status" aria-live="polite" style="margin:0"></div>
            <div class="controls fs-floating" id="controls" style="display:none">${_slidersHTML("Apply &amp; start")}</div>
          </div>
      `;
@@ -178,12 +178,12 @@ function _buildShell() {
       <div class="stage">
         <div class="stage-main"><div id="canvas-wrap"></div></div>
         <div class="stage-side">
-          <div class="status" id="status"><span class="dot"></span><span id="status-text">in progress</span></div>
+          <div class="status" id="status"><span class="dot"></span><span id="status-text" role="status" aria-live="polite">in progress</span></div>
           <div class="preset-row">
             <select id="preset-select">${_presetOptionsHTML()}</select>
           </div>
           <div class="row tight" id="btn-row">${_buttonsHTML()}</div>
-          <div class="hint-note" id="note"></div>
+          <div class="hint-note" id="note" role="status" aria-live="polite"></div>
           <div class="controls" id="controls" style="display:none">${_slidersHTML("Apply &amp; generate")}</div>
         </div>
       </div>
@@ -535,9 +535,11 @@ function _wireShell() {
 // ---- info modal ----
 
 let _infoP5 = null;
+let _infoOpener = null;
 
 function _openInfo() {
   if (document.getElementById("info-backdrop")) return;
+  _infoOpener = document.activeElement;
   const anim = _cfg.info.anim;
   const title = _cfg.info.title;
   const text = _cfg.info.text;
@@ -560,11 +562,13 @@ function _openInfo() {
   });
   document.getElementById("info-close").addEventListener("click", _closeInfo);
   document.addEventListener("keydown", _infoKey, true);
+  document.getElementById("info-close").focus();
 
   const wrap = document.getElementById("info-canvas-wrap");
   const holder = document.createElement("div");
   wrap.appendChild(holder);
 
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
   _infoP5 = new p5((p) => {
     let frame = 0;
     p.setup = () => {
@@ -575,6 +579,7 @@ function _openInfo() {
     p.draw = () => {
       frame++;
       anim(p, 440, 280, frame);
+      if (reduceMotion) p.noLoop();   // reduced motion: one still frame
     };
   });
 }
@@ -584,6 +589,8 @@ function _openInfo() {
 function _infoKey(e) {
   e.stopPropagation();
   if (e.key === "Escape") { e.preventDefault(); _closeInfo(); }
+  // the only focusable control in the dialog is the close button: keep Tab there
+  if (e.key === "Tab") { e.preventDefault(); document.getElementById("info-close")?.focus(); }
 }
 
 function _closeInfo() {
@@ -593,4 +600,7 @@ function _closeInfo() {
     _infoP5 = null;
   }
   document.getElementById("info-backdrop")?.remove();
+  const back = _infoOpener;
+  _infoOpener = null;
+  if (back && document.body.contains(back)) back.focus();
 }

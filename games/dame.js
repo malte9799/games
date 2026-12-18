@@ -27,6 +27,7 @@ initGame({
   ],
   buttons: [
     { id: "btn-new", label: "Neue Partie", primary: true, onClick: () => startNew() },
+    { id: "btn-undo", label: "Zug zurück", onClick: () => undoMove() },
     { id: "btn-flip", label: "Brett drehen", onClick: () => toggleFlip() },
     { id: "btn-sound", label: "Sound an", onClick: () => toggleSound() },
   ],
@@ -48,7 +49,7 @@ initGame({
     text: [
       "Ziel ist es, alle gegnerischen Steine zu schlagen oder den Gegner so zu blockieren, dass er keinen Zug mehr hat. Es herrscht Schlagzwang: Wenn ein Schlag möglich ist, muss geschlagen werden. Mehrfache Sprünge klickst du Feld für Feld – die möglichen nächsten Landefelder sind markiert.",
       "Deutsche Dame (8×8): Einfache Steine ziehen vorwärts, schlagen aber vorwärts und rückwärts. Die Dame zieht und schlägt beliebig weit diagonal. Checkers (8×8): Einfache Steine schlagen nur vorwärts, die Dame zieht und schlägt nur ein Feld. Internationale Dame (10×10): wie Deutsche Dame, aber mit fliegender Dame und der Pflicht, die längste Schlagfolge zu spielen.",
-      "Oben wählst du Variante, Stufe und Seite. „Lokal“ ist Zwei-Spieler-Betrieb am selben Gerät; das Brett dreht sich automatisch zum Spieler, der am Zug ist. Tasten: N neue Partie · F Brett drehen · Esc Auswahl aufheben.",
+      "Oben wählst du Variante, Stufe und Seite. „Lokal“ ist Zwei-Spieler-Betrieb am selben Gerät; das Brett dreht sich automatisch zum Spieler, der am Zug ist. Tasten: N neue Partie · U / Strg+Z Zug zurück · F Brett drehen · Esc Auswahl aufheben.",
     ],
   },
 });
@@ -63,6 +64,7 @@ let keys = [];
 let lastMove = null;
 let result = null;
 let thinking = false;
+let snaps = [];
 let flipped = humanColor === "b";
 let moveBody = null;
 let resultEl = null;
@@ -150,6 +152,7 @@ function startNew() {
   pos = E.startPosition(variant);
   moves = [];
   keys = [E.positionKey(pos)];
+  snaps = [];
   lastMove = null;
   result = null;
   thinking = false;
@@ -172,6 +175,7 @@ function onBoardMove(move) {
 
 function applyMove(move) {
   const mover = pos.turn;
+  snaps.push({ pos, n: moves.length, k: keys.length, last: lastMove });
   const text = E.moveToText(pos, move);
   const capture = move.captures.length > 0;
   const next = E.makeMove(pos, move);
@@ -204,6 +208,7 @@ function applyMove(move) {
 
   if (result) {
     DameView.playSound("end");
+    if (mode === "ai" && result.winner === humanColor) celebrate(1);
     showResultOverlay();
   } else if (move.promo) {
     if (soundOn) DameView.playSound("check");
@@ -212,6 +217,28 @@ function applyMove(move) {
   }
 
   maybeAiMove(mover);
+}
+
+function undoMove() {
+  if (!E || !board || !snaps.length) return;
+  gameToken++;
+  thinking = false;
+  let s;
+  do {
+    s = snaps.pop();
+    pos = s.pos;
+    moves.length = s.n;
+    keys.length = s.k;
+    lastMove = s.last;
+  } while (mode === "ai" && pos.turn !== humanColor && snaps.length);
+  result = null;
+  removeResult();
+  if (mode === "local") flipped = pos.turn === "b";
+  board.setFlip(flipped);
+  board.setPosition(pos, { last: lastMove });
+  renderMoveList();
+  updateStatus();
+  maybeAiMove();
 }
 
 function maybeAiMove() {
@@ -344,6 +371,7 @@ function keyPressed() {
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
   if (key === "n" || key === "N") { startNew(); return false; }
+  if (key === "u" || key === "U" || ((key === "z" || key === "Z") && (keyIsDown(CONTROL) || keyIsDown(91)))) { undoMove(); return false; }
   if (key === "f" || key === "F") { if (mode !== "local") toggleFlip(); return false; }
   if (key === "Escape") {
     if (board) board.clear();

@@ -95,7 +95,7 @@ html[data-theme="kinetic"] #home .card {
   --rot: -5deg;
 }
 html[data-theme="kinetic"] #home .card:nth-child(even) { --rot: 4deg; }
-html[data-theme="kinetic"] #home .card:hover, html[data-theme="kinetic"] #home .card:focus-visible { background: #0e0e0e; z-index: 6; transform: none; border-color: #0e0e0e; box-shadow: none; }
+html[data-theme="kinetic"] #home .card:hover, html[data-theme="kinetic"] #home .card:focus-visible, html[data-theme="kinetic"] #home .card:has(> .card-link:focus-visible) { background: #0e0e0e; z-index: 6; transform: none; border-color: #0e0e0e; box-shadow: none; }
 html[data-theme="kinetic"] #home .card::before {
   content: counter(kg, decimal-leading-zero);
   position: absolute; left: 6px; top: 12px; font: 700 14px/1 var(--font); font-variation-settings: "wdth" 120, "wght" 700; letter-spacing: 0.12em; color: var(--muted);

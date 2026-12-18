@@ -20,6 +20,7 @@ initGame({
   ],
   buttons: [
     { id: "btn-new",   label: "Neue Partie",   primary: true, onClick: () => startNew() },
+    { id: "btn-undo", label: "Zug zurück", onClick: () => undoMove() },
     { id: "btn-flip",  label: "Brett drehen",  onClick: () => toggleFlip() },
     { id: "btn-sound", label: "Sound an",      onClick: () => toggleSound() },
   ],
@@ -40,7 +41,7 @@ initGame({
     title: "So wird gespielt",
     text: [
       "Tippe oder klicke eine eigene Figur an und dann das Zielfeld – oder ziehe sie mit der Maus. Punkte zeigen legale Züge, ein Ring bedeutet Schlagen. Der letzte Zug und ein Schach sind farbig markiert. Rochade, en passant und Umwandlung funktionieren wie im Turnier.",
-      "Gegen die KI wählst du oben Stufe und Seite. „Lokal“ ist Zwei-Spieler-Betrieb am selben Gerät; das Brett dreht sich automatisch zum Spieler, der am Zug ist. Tasten: N neue Partie · F Brett drehen · Esc Auswahl aufheben.",
+      "Gegen die KI wählst du oben Stufe und Seite. „Lokal“ ist Zwei-Spieler-Betrieb am selben Gerät; das Brett dreht sich automatisch zum Spieler, der am Zug ist. Tasten: N neue Partie · U / Strg+Z Zug zurück · F Brett drehen · Esc Auswahl aufheben.",
     ],
   },
 });
@@ -55,6 +56,7 @@ let keys = [];
 let lastMove = null;
 let result = null;
 let thinking = false;
+let snaps = [];
 let flipped = humanColor === "b";
 let moveBody = null;
 let capBody = null;
@@ -124,6 +126,7 @@ function startNew() {
   pos = E.parseFen(E.START_FEN);
   sans = [];
   keys = [E.positionKey(pos)];
+  snaps = [];
   captured = { w: [], b: [] };
   lastMove = null;
   result = null;
@@ -148,6 +151,7 @@ function onBoardMove(move) {
 
 function applyMove(move) {
   const mover = pos.turn;
+  snaps.push({ pos, n: sans.length, k: keys.length, last: lastMove, cap: { w: captured.w.slice(), b: captured.b.slice() } });
   const san = E.moveToSan(pos, move);
   const capture = !!move.captured;
   const next = E.makeMove(pos, move);
@@ -179,6 +183,7 @@ function applyMove(move) {
 
   if (result) {
     SchachView.playSound("end");
+    if (mode === "ai" && result.winner === humanColor) celebrate(1);
     showResultOverlay();
   } else if (E.inCheck(pos)) {
     if (soundOn) SchachView.playSound("check");
@@ -187,6 +192,30 @@ function applyMove(move) {
   }
 
   maybeAiMove(mover);
+}
+
+function undoMove() {
+  if (!E || !board || !snaps.length) return;
+  gameToken++;
+  thinking = false;
+  let s;
+  do {
+    s = snaps.pop();
+    pos = s.pos;
+    sans.length = s.n;
+    keys.length = s.k;
+    lastMove = s.last;
+    captured = { w: s.cap.w.slice(), b: s.cap.b.slice() };
+  } while (mode === "ai" && pos.turn !== humanColor && snaps.length);
+  result = null;
+  removeResult();
+  if (mode === "local") flipped = pos.turn === "b";
+  board.setFlip(flipped);
+  board.setPosition(pos, { last: lastMove });
+  renderMoveList();
+  renderCaptures();
+  updateStatus();
+  maybeAiMove();
 }
 
 function maybeAiMove() {
@@ -336,6 +365,7 @@ function keyPressed() {
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
   if (key === "n" || key === "N") { startNew(); return false; }
+  if (key === "u" || key === "U" || ((key === "z" || key === "Z") && (keyIsDown(CONTROL) || keyIsDown(91)))) { undoMove(); return false; }
   if (key === "f" || key === "F") { if (mode !== "local") toggleFlip(); return false; }
   if (key === "Escape") {
     if (board) { board.selected = null; board.legal = []; board.dragging = false; }

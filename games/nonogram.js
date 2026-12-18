@@ -29,7 +29,7 @@ initGame({
     title: "How to play",
     text: [
       "Each clue lists the runs of filled cells in that row or column, in order, with at least one gap between runs. Every puzzle has exactly one solution, reachable by pure logic — no guessing needed.",
-      "Left-drag paints, right-drag (or Ctrl, or Cross mode on touch) crosses out cells you've ruled out. Clues turn green when their line is right. Scroll to zoom, Shift-drag to pan, R resets the view. U / Ctrl+Z undo.",
+      "Left-drag paints, right-drag (or Ctrl, or Cross mode on touch) crosses out cells you've ruled out. Clues turn green when their line is right. Scroll to zoom, Shift-drag to pan, R resets the view. Keys: N new · U / Ctrl+Z undo · X cross mode · H hint.",
     ],
   },
 });
@@ -43,6 +43,15 @@ let cluesC = [];   // column clues
 let cluesR = [];   // row clues
 let solved = false;
 let seed = 0;
+let startMs = 0, endMs = 0;   // timer: first stroke -> solved
+let hinted = false;           // hints void the best time
+let bestMs = 0, newBestMs = false;
+const bestKey = () => "nonogram_best_" + cols + "x" + rows;
+function loadBestMs() { try { return parseInt(localStorage.getItem(bestKey())) || 0; } catch { return 0; } }
+function fmtTime(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+}
 
 let crossMode = false;
 let history = [];  // undo stack: one entry per stroke, [{ i, j, prev }]
@@ -255,6 +264,8 @@ function newGame() {
   buildClues();
   makeGrid();
   solved = false;
+  startMs = endMs = 0;
+  hinted = false; newBestMs = false; bestMs = loadBestMs();
   history = [];
   stroke_ = null;
   hintCell = null;
@@ -277,10 +288,17 @@ function celebrateNonogram() {
 function setCellState(i, j, v) {
   if (solved || board[i][j] === v) return;
   (stroke_ || (stroke_ = [])).push({ i, j, prev: board[i][j] });
+  if (!startMs) startMs = millis();
   board[i][j] = v;
   if (v === 1) spawnInkDust(i, j, PAL.lilac);
   if (checkSolved()) {
     solved = true;
+    endMs = millis();
+    const ms = Math.round(endMs - startMs);
+    if (!hinted && ms > 0 && (!bestMs || ms < bestMs)) {
+      bestMs = ms; newBestMs = true;
+      try { localStorage.setItem(bestKey(), String(ms)); } catch {}
+    }
     celebrateNonogram();
   }
 }
@@ -301,6 +319,7 @@ function undo() {
 // logic can deduce from what's on the board and fill or cross it.
 function hintStep() {
   if (solved) return;
+  hinted = true;
   endStroke();
   const wrong = [];
   for (let i = 0; i < cols; i++)
@@ -591,12 +610,12 @@ function draw() {
   cursor(hoverCol >= 0 ? (crossMode ? CROSS : HAND) : ARROW);
 
   if (solved) {
-    setStatus("solved — nice picture!", "solved");
+    setStatus("solved in " + fmtTime(endMs - startMs) + (bestMs ? (newBestMs ? " · new best!" : " · best " + fmtTime(bestMs)) : ""), "solved");
   } else {
     let done = 0;
     for (let i = 0; i < cols; i++) if (_colCorrect(i)) done++;
     for (let j = 0; j < rows; j++) if (_rowCorrect(j)) done++;
-    setStatus(done + " / " + (cols + rows) + " lines right" + (crossMode ? " · cross mode" : ""), null);
+    setStatus(done + " / " + (cols + rows) + " lines right" + (crossMode ? " · cross mode" : "") + (startMs ? " · " + fmtTime(millis() - startMs) : "") + (bestMs ? " · best " + fmtTime(bestMs) : ""), null);
   }
 }
 
@@ -677,6 +696,7 @@ function mouseReleased() {
 }
 
 function keyPressed() {
+  if (key === "h" || key === "H") { confirmHint(hintStep); return false; }
   if (key === "n" || key === "N") { newGame(); return false; }
   if (key === "r" || key === "R") { resetView(); return false; }
   if (key === "x" || key === "X") { crossMode = !crossMode; setButtonActive("btn-cross", crossMode); return false; }

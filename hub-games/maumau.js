@@ -762,6 +762,10 @@ export default {
         clearTimeout(catchTimer);
         note("Der Gastgeber hat gewechselt – die Runde verfällt ungestraft.");
       }
+      if (you && st.phase !== "play" && ctx.room()) {            // drop seats that are already gone (their leave is still pending)
+        const here = st.order.filter((x) => ctx.room().players.some((p) => p.id === x));
+        if (here.length >= 2 && here.length < st.order.length) { st.order = here; st.turn = 0; }
+      }
       deck = []; discard = []; hands = {}; drawnCard = null;
       paintDOM();
       if (ctx.isHost) push();
@@ -773,8 +777,12 @@ export default {
       if (idx < 0) { paintDOM(); return; }
       if (ctx.isHost) {
         if (hands[id]) { deck.unshift(...hands[id]); delete hands[id]; }   // their cards go back under the pile
+        const wasTurn = idx === st.turn;
         st.order.splice(idx, 1);
+        const n = st.order.length;
         if (st.turn > idx) st.turn--;
+        else if (wasTurn && st.dir < 0 && n) st.turn = (idx - 1 + n) % n;   // moving backwards: the previous seat is next
+        if (st.turn >= n) st.turn = 0;
         if (st.catch === id) { st.catch = null; clearTimeout(catchTimer); }
         if (st.drawn === id) { st.drawn = null; drawnCard = null; }
       }
@@ -787,6 +795,18 @@ export default {
     });
     ctx.onEvent("join", () => paintDOM());
 
+    let resumedHost = false;
+    if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table; the hands are gone, so a running round is voided
+      const c = clean(ctx.cachedState(), ids);
+      if (c) {
+        st = c; resumedHost = true;
+        if (st.phase === "play") {
+          st.phase = "over"; st.winner = null; st.catch = null; st.drawn = null;
+          note("Der Gastgeber hat neu geladen – die Runde verfällt ungestraft.");
+        }
+      }
+    }
+
     paintDOM();
     setTimeout(() => { try { rootEl.focus({ preventScroll: true }); } catch {} }, 80);
 
@@ -794,7 +814,13 @@ export default {
       go() {
         // no setup screen: the host deals as soon as everybody is at the table
         if (ctx.isHost && st.phase === "setup") deal();
+        else if (resumedHost && ctx.isHost) push();
         paintDOM();
+      },
+      resync(to) {                                               // public state + that player's hand (everybody's when to is undefined)
+        push();
+        if (st.phase !== "play") return;
+        for (const id of to === undefined ? st.order : [to]) if (hands[id]) sendHand(id);
       },
       destroy() {
         clearTimeout(catchTimer);

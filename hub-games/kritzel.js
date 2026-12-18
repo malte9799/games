@@ -41,7 +41,7 @@ export default {
       onMessage: (t, fn) => ctx.onMessage(t, fn),
       on: (ev, fn) => ctx.onEvent(ev, fn),
       get isHost() { return !!ctx.isHost; },
-      get connected() { return true; },
+      get connected() { return ctx.connected !== false; },
       get players() { return ctx.players || []; },
       get state() { return { code: "", status: "playing", game: "kritzel", min: 2, max: 4, hostId: ctx.hostId, players: ctx.players || [] }; },
       endGame: () => ctx.end(),
@@ -52,9 +52,11 @@ export default {
     };
     window.__KR_ROOT__ = root;
     window.__KR_PLAYERS__ = ctx.players;
+    window.__KR_RESUMED__ = !!ctx.resumed;
     window.__kritzelHubInit();
     return {
       go() { try { window.__kritzelHubGo(); } catch (e) { console.error(e); } },
+      resync(to) { try { window.__kritzelHubResync(to); } catch (e) { console.error(e); } },
       destroy() { try { window.__kritzelHubDestroy(); } catch (e) { /* nothing left to stop */ } },
     };
   },

@@ -242,9 +242,10 @@ function startRound() {
   canvasMsg = ""; canvasSubMsg = ""; canvasSubMsg2 = "";
   revealAt = 0;
   // Check instant 31
-  for (let i = 0; i < playerCount; i++) {
-    if (handFireCheck(hands[i])) { phase = "roundEnd"; endRound("fire", i); return; }
-  }
+  const fires = [];
+  for (let i = 0; i < playerCount; i++) if (handFireCheck(hands[i])) fires.push(i);
+  if (fires.length >= 2) { startRound(); flashNote("Zweimal 31 – Unentschieden, neu gegeben."); return; }
+  if (fires.length === 1) { phase = "roundEnd"; endRound("fire", fires[0]); return; }
   phase = turn === 0 ? "pick" : "ai-thinking";
   if (turn !== 0) { aiDelay = 60; }
   dealAnimation();
@@ -307,6 +308,7 @@ function playerDrawFromDeck() {
   discard.push(thrown);
   discardPulse = 20;
   animateSwap(0, idx, drawn, thrown, "deck");
+  if (handFireCheck(hands[0])) { phase = "roundEnd"; endRound("fire", 0); return; }
   endPlayerTurn();
 }
 
@@ -320,6 +322,7 @@ function playerDrawFromDiscard() {
   hands[0][idx] = drawn;
   discardPulse = 20;
   animateSwap(0, idx, drawn, thrown, "discard");
+  if (handFireCheck(hands[0])) { phase = "roundEnd"; endRound("fire", 0); return; }
   endPlayerTurn();
 }
 
@@ -496,8 +499,11 @@ function endRound(reason, whoKnocked) {
 
   // Check game over
   const alive = lives.filter((l) => l > 0).length;
-  if (alive <= 1) {
-    gameOverData = { winner: lives.findIndex((l) => l > 0) };
+  if (alive <= 1 || lives[0] <= 0) {
+    // human out (or only one left): the game ends, the survivor with the most lives wins
+    let w = 0;
+    for (let i = 1; i < playerCount; i++) if (lives[i] > lives[w]) w = i;
+    gameOverData = { winner: w };
     phase = "gameOver";
     if (gameOverData.winner === 0) celebrate(2);
     updateStatus();

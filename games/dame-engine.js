@@ -155,7 +155,7 @@ export function positionKey(pos) {
 // ---- move generation ----
 
 // Every landing square for one jump from `sq`; captured squares are tracked by the
-// caller (the DFS removes them temporarily so a piece can't be taken twice).
+// caller (the DFS marks them "x" so they block and can't be taken twice).
 function jumpOptions(pos, board, sq, piece, cfg) {
   const n = pos.n;
   const king = isKingPiece(piece);
@@ -175,7 +175,7 @@ function jumpOptions(pos, board, sq, piece, cfg) {
       while (r >= 0 && r < n && c >= 0 && c < n) {
         const ch = board[r * n + c];
         if (!ch) { r += dr; c += dc; continue; }
-        if (colorOf(ch) === color) break;
+        if (ch === "x" || colorOf(ch) === color) break;   // "x" = already captured, still blocks
         // first piece is an enemy: every empty square behind it is a landing option
         let lr = r + dr, lc = c + dc;
         while (lr >= 0 && lr < n && lc >= 0 && lc < n && !board[lr * n + lc]) {
@@ -188,7 +188,7 @@ function jumpOptions(pos, board, sq, piece, cfg) {
       const r = r0 + dr, c = c0 + dc;
       if (r < 0 || r >= n || c < 0 || c >= n) continue;
       const ch = board[r * n + c];
-      if (!ch || colorOf(ch) === color) continue;
+      if (!ch || ch === "x" || colorOf(ch) === color) continue;
       const lr = r + dr, lc = c + dc;
       if (lr < 0 || lr >= n || lc < 0 || lc >= n) continue;
       if (board[lr * n + lc]) continue;
@@ -222,7 +222,7 @@ function captureSequencesFrom(pos, from, cfg) {
     }
     for (const o of options) {
       const saved = work[o.captured];
-      work[o.captured] = null;
+      work[o.captured] = "x";   // stays on the board as a blocker until the move ends
       work[o.to] = piece;
       path.push(o.to);
       captures.push(o.captured);
@@ -400,7 +400,7 @@ function order(moves) {
 
 function quiesce(pos, alpha, beta, qdepth, deadline, ply) {
   nodes++;
-  if ((nodes & 1023) === 0 && now() > deadline) throw TIMEOUT;
+  if ((nodes & 127) === 0 && now() > deadline) throw TIMEOUT;
   const moves = legalMoves(pos);
   if (!moves.length) return -MATE + ply;
   if (!moves[0].captures.length) return pos.turn === "w" ? evaluate(pos) : -evaluate(pos);
@@ -420,7 +420,7 @@ function quiesce(pos, alpha, beta, qdepth, deadline, ply) {
 
 function search(pos, depth, alpha, beta, ply, deadline) {
   nodes++;
-  if ((nodes & 1023) === 0 && now() > deadline) throw TIMEOUT;
+  if ((nodes & 127) === 0 && now() > deadline) throw TIMEOUT;
   const moves = legalMoves(pos);
   if (!moves.length) return -MATE + ply;
   if (depth <= 0) return quiesce(pos, alpha, beta, 4, deadline, ply);
@@ -437,7 +437,7 @@ function search(pos, depth, alpha, beta, ply, deadline) {
   return best;
 }
 
-function rootSearch(pos, depth, deadline) {
+function rootSearch(pos, depth, deadline, exact) {
   const moves = order(legalMoves(pos));
   const out = [];
   let alpha = -Infinity;
@@ -445,7 +445,7 @@ function rootSearch(pos, depth, deadline) {
     const next = makeMove(pos, m);
     const score = -search(next, depth - 1, -Infinity, -alpha, 1, deadline);
     out.push({ move: m, score });
-    if (score > alpha) alpha = score;
+    if (!exact && score > alpha) alpha = score;   // full window when noise needs exact scores
   }
   return out;
 }
@@ -461,7 +461,7 @@ export function chooseMove(pos, level = 2) {
   let scored = moves.map((move) => ({ move, score: 0 }));
   for (let depth = 1; depth <= cfg.depth; depth++) {
     try {
-      scored = rootSearch(pos, depth, deadline);
+      scored = rootSearch(pos, depth, deadline, cfg.noise > 0);
     } catch (e) {
       if (e !== TIMEOUT) throw e;
       break;

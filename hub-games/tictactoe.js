@@ -107,6 +107,10 @@ export default {
       wins: Object.fromEntries(order.map((id) => [id, 0])), draws: 0, round: 0,
     };
     freshBoard(st);
+    if (ctx.resumed && ctx.isHost && ctx.cachedState) {           // reloaded host: carry on with the last known state
+      const c = clean(ctx.cachedState(), ids);
+      if (c) st = c;
+    }
 
     root.innerHTML = `<div class="ttt"><div class="ttt-head"><div class="ttt-seats"></div><div class="ttt-status" aria-live="polite"></div></div>
       <div class="ttt-stage"></div><div class="ttt-act"></div><div class="ttt-table"></div></div>`;
@@ -238,7 +242,9 @@ export default {
     }
     function setMode(m) {
       if (!ctx.isHost || !(m in MODES) || st.phase === "play") return;
-      st.mode = m; freshBoard(st); push();
+      st.mode = m;
+      if (st.phase === "setup") freshBoard(st);                  // between rounds only the mode changes; begin() clears the board
+      push();
     }
 
     stage.addEventListener("click", (e) => {
@@ -276,9 +282,15 @@ export default {
       }
       render();
     });
+    ctx.onEvent("join", ({ id }) => {                            // a dropped seat came back within the grace time
+      if (!ids.has(id) || !st.gone.includes(id)) return;
+      st.gone = st.gone.filter((x) => x !== id);
+      if (!st.seats.includes(id) && !st.queue.includes(id)) st.queue = [...st.queue, id];
+      if (ctx.isHost) push(); else render();
+    });
     ctx.onEvent("host", ({ you }) => { if (you) push(); });     // new host: re-broadcast what I know
 
     render();
-    return { destroy() { window.removeEventListener("themechange", paint); } };
+    return { resync() { ctx.send("state", st); }, destroy() { window.removeEventListener("themechange", paint); } };
   },
 };

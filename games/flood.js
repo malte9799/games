@@ -27,7 +27,7 @@ initGame({
     title: "How to play",
     text: [
       "You own the top-left corner. Picking a color (swatches, number keys, or clicking any cell) recolors your whole territory, absorbing every touching region of that color. Flood the entire board before the move counter runs out.",
-      "Keys: 1–8 pick a color · U undo · N new board.",
+      "Keys: 1–8 pick a color · U or Ctrl+Z undo · N new board.",
     ],
   },
 });
@@ -74,14 +74,25 @@ function bestKey() {
   return "flood_best_" + SIZE + "x" + SIZE + "_" + NCOLORS;
 }
 let best = null;
+let newBest = false;   // only a strictly better result counts, a tie is not a new best
+let gridVer = 0;       // bumped whenever grid contents change (invalidates the owned-region cache)
+let _own = null;
+function ownedCache() {
+  if (!_own || _own.g !== grid || _own.ver !== gridVer) {
+    const pairs = regionFrom(grid, 0, 0);
+    _own = { g: grid, ver: gridVer, pairs, set: new Set(pairs.map(([r, c]) => r + "," + c)) };
+  }
+  return _own;
+}
 function loadBest() {
   try { const v = localStorage.getItem(bestKey()); best = v ? parseInt(v) : null; } catch { best = null; }
 }
 function maybeSaveBest() {
   try {
-    if (best === null || moves <= best) {
+    if (best === null || moves < best) {
       localStorage.setItem(bestKey(), String(moves));
       best = moves;
+      newBest = true;
     }
   } catch {}
 }
@@ -186,6 +197,8 @@ function newGame() {
   won = false;
   history = [];
   ripple = null;
+  gridVer++;
+  newBest = false;
   clearParticles();
   loadBest();
   updateStatus();
@@ -242,6 +255,7 @@ function finishPick() {
   const col = ripple.col;
   for (const { r, c } of ripple.cells) grid[r][c] = col;
   ripple = null;
+  gridVer++;
 
   if (isFullyFlooded()) {
     gameOver = true;
@@ -265,13 +279,14 @@ function undo() {
     return;
   }
   ({ grid, moves } = history.pop());
+  gridVer++;
   gameOver = false;
   updateStatus();
 }
 
 function updateStatus() {
   if (gameOver) {
-    setStatus(won ? "flooded in " + moves + " moves" + (best === moves ? " · new best!" : "") : "out of moves — undo or try a new board", won ? "solved" : "dead");
+    setStatus(won ? "flooded in " + moves + " moves" + (newBest ? " · new best!" : "") : "out of moves — undo or try a new board", won ? "solved" : "dead");
   } else {
     setStatus(moves + " / " + moveLimit + " moves" + (best !== null ? " · best " + best : ""), null);
   }
@@ -484,17 +499,20 @@ function draw() {
   // border tracing the boundary of the flooded (owned) region — cells past
   // the ripple's flip midpoint already read as owned, so the border grows
   // outward in step with the animation
-  const owned = regionFrom(grid, 0, 0);
-  const ownedSet = new Set(owned.map(([r, c]) => r + "," + c));
+  const oc = ownedCache();
+  let ownedSet = oc.set, ownedList = oc.pairs;
   if (rippleState) {
-    for (const [key, t] of rippleState) if (t >= 0.5) ownedSet.add(key);
+    ownedSet = new Set(oc.set);
+    ownedList = oc.pairs.slice();
+    for (const [key, t] of rippleState) {
+      if (t >= 0.5 && !ownedSet.has(key)) { ownedSet.add(key); ownedList.push(key.split(",").map(Number)); }
+    }
   }
   stroke(...PAL.ink, 230);
   strokeWeight(2);
   strokeCap(ROUND);
   const g2 = gap / 2;
-  for (const key of ownedSet) {
-    const [r, c] = key.split(",").map(Number);
+  for (const [r, c] of ownedList) {
     const x = ox + c * cellSize - g2, y = oy + r * cellSize - g2;
     if (r === 0 || !ownedSet.has((r - 1) + "," + c)) line(x, y, x + cellSize, y);
     if (r === SIZE - 1 || !ownedSet.has((r + 1) + "," + c)) line(x, y + cellSize, x + cellSize, y + cellSize);
@@ -559,6 +577,10 @@ function mousePressed() {
 }
 
 function keyPressed() {
+  if (keyIsDown(CONTROL) || keyIsDown(91) || keyIsDown(93) || keyIsDown(ALT)) {
+    if (key === "z" || key === "Z") { undo(); return false; }
+    return;   // keep other browser shortcuts
+  }
   if (key === "n" || key === "N") { newGame(); return false; }
   if (key === "u" || key === "U") { undo(); return false; }
   if (key >= "1" && key <= "8") {

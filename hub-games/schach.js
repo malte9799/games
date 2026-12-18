@@ -44,6 +44,8 @@ function clean(d, ids) {
   }
   return {
     rev: Number.isInteger(d.rev) && d.rev >= 0 ? d.rev : 0,
+    epoch: Number.isInteger(d.epoch) && d.epoch >= 0 ? d.epoch : 0,      // raised by every new host, so its state beats a higher rev of the old one
+    keys: Array.isArray(d.keys) ? d.keys.filter((k) => typeof k === "string").slice(-100).map((k) => k.slice(0, 120)) : [],
     round: Number.isInteger(d.round) && d.round >= 1 ? d.round : 1,
     seats,
     fen: E.toFen(pos),
@@ -122,6 +124,8 @@ export default {
       const other = ids.find((id) => id !== host) || null;
       return {
         rev: (st ? st.rev : 0) + 1,
+        epoch: st ? st.epoch | 0 : 0,
+        keys: [],
         round: 1,
         seats: [host, other],
         fen: E.START_FEN,
@@ -141,7 +145,8 @@ export default {
       const grew = !!before && next.sans.length > before.sans.length;
       st = next;
       cur = E.parseFen(st.fen);
-      keys = [E.positionKey(cur)];
+      const pk = E.positionKey(cur);                                   // keep the repetition history across reload / host change
+      keys = st.keys.length && st.keys[st.keys.length - 1] === pk ? st.keys.slice() : [pk];
       animateNext = grew && st.last ? st.last : null;
       if (before && next.round !== before.round) seenSans = null;
       render();
@@ -162,6 +167,7 @@ export default {
         st.fen = E.toFen(cur);
         st.check = E.inCheck(cur);
       }
+      st.keys = keys.slice(-100);
       ctx.send("state", st);
       render();
     }
@@ -477,7 +483,7 @@ export default {
     ctx.onMessage("state", ({ data, from }) => {
       if (from === ctx.hostId) {
         const n = clean(data, seen);
-        if (n && (!st || n.rev >= st.rev)) adopt(n);
+        if (n && (!st || n.epoch > st.epoch || (n.epoch === st.epoch && n.rev >= st.rev))) adopt(n);
         return;
       }
       // host reloaded: until it has a state, it may take the snapshot of a player who stayed
@@ -508,13 +514,17 @@ export default {
       if (ctx.isHost) { fillSeats(); push(); } else render();
     });
     ctx.onEvent("host", ({ you }) => {
-      if (you) { fillSeats(); push(); }
+      if (you) { if (st) st.epoch = (st.epoch | 0) + 1; fillSeats(); push(); }
     });
 
     // ---- start ----
 
     function go() {
       if (ctx.isHost) {
+        if (!st && ctx.resumed && ctx.cachedState) {       // reloaded host: carry on with the last state it sent
+          const n = clean(ctx.cachedState(), seen);
+          if (n) adopt(n);
+        }
         if (st) { push(); return; }
         ctx.send("restore");                               // after a reload the seat that stayed has the snapshot
         restoreTimer = setTimeout(() => {
@@ -533,6 +543,13 @@ export default {
 
     return {
       go,
+      resync(to) {                                         // current snapshot to the one who came back (everybody if to is undefined)
+        if (!st) return;
+        if (to === undefined) { push(); return; }
+        if (cur) { st.fen = E.toFen(cur); st.check = E.inCheck(cur); }
+        st.keys = keys.slice(-100);
+        ctx.send("state", st, to);
+      },
       destroy() {
         clearTimeout(restoreTimer);
         clearTimeout(resignTimer);

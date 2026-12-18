@@ -11,7 +11,12 @@ export default {
     const kit = shell(ctx, { title: "Klick-Rennen" }), root = kit.body;
     const score = Object.fromEntries(ctx.players.map((p) => [p.id, 0]));
     const names = Object.fromEntries(ctx.players.map((p) => [p.id, p.name]));
-    let phase = "wait", left = DURATION, tick = 0, result = null;
+    let phase = "wait", left = DURATION, tick = 0, result = null, t0 = 0, sendT = 0, sendAt = 0;
+    const sendScore = () => { sendAt = Date.now(); clearTimeout(sendT); sendT = 0; ctx.send("score", score[ctx.me.id]); };
+    const sendThrottled = () => {                              // at most one message per 100 ms, the last click always goes out
+      const wait = 100 - (Date.now() - sendAt);
+      if (wait <= 0) sendScore(); else if (!sendT) sendT = setTimeout(sendScore, wait);
+    };
 
     root.innerHTML = `<div class="cr"><div class="cr-clock">–</div><button class="primary cr-btn" disabled>Warte auf die anderen …</button><ol class="cr-board"></ol><div class="cr-note"></div></div>`;
     const clock = root.querySelector(".cr-clock"), btn = root.querySelector(".cr-btn"), ol = root.querySelector(".cr-board"), note = root.querySelector(".cr-note");
@@ -25,30 +30,50 @@ export default {
       note.innerHTML = result ? `<b>${esc(names[result.winner])}</b> gewinnt mit ${score[result.winner]} Klicks.` : "";
     }
 
-    btn.addEventListener("pointerdown", () => { if (phase !== "run") return; score[ctx.me.id]++; ctx.send("score", score[ctx.me.id]); render(); });
-    ctx.onMessage("score", ({ from, data }) => { if (from in score && Number.isFinite(data)) { score[from] = Math.max(score[from], data | 0); render(); } });
+    btn.addEventListener("pointerdown", () => { if (phase !== "run") return; score[ctx.me.id]++; sendThrottled(); render(); });
+    ctx.onMessage("score", ({ from, data }) => {
+      if (!(from in score) || !Number.isFinite(data)) return;
+      const cap = Math.ceil((Math.min(t0 ? Date.now() - t0 : 0, DURATION * 1000) + 1500) / 1000) * 20;   // forged scores: at most 20 clicks per second
+      score[from] = Math.max(score[from], Math.min(data | 0, cap)); render();
+    });
+    ctx.onMessage("hello", ({ from }) => { if (ctx.isHost) ctx.send("sync", { score, left, result, phase, names }, from); });
+    ctx.onMessage("sync", ({ from, data }) => {                // a resumed guest catches up with the host's round
+      if (from !== ctx.hostId || !data || !data.score) return;
+      for (const id in data.score) { if (!(id in score)) { score[id] = 0; names[id] = (data.names && data.names[id]) || "Spieler"; } score[id] = Math.max(score[id], data.score[id] | 0); }
+      if (data.phase === "over" || data.result) { clearInterval(tick); phase = "over"; if (data.result) result = { winner: data.result.winner }; }
+      else if (phase === "wait") { t0 = Date.now() - (DURATION - (data.left | 0)) * 1000; startClock(); }
+      render();
+    });
     ctx.onMessage("result", ({ from, data }) => {                 // the host's table is the official one
       if (from !== ctx.hostId || !data || !data.score) return;
       for (const id in data.score) if (id in score) score[id] = data.score[id] | 0;
       phase = "over"; result = { winner: data.winner }; render();
     });
     ctx.onEvent("leave", ({ id }) => { if (phase === "run" || phase === "wait") { delete score[id]; render(); } });
+    ctx.onEvent("join", (p) => { if (!(p.id in score)) score[p.id] = 0; names[p.id] = p.name; render(); });
+    ctx.onEvent("host", ({ you }) => { if (you && phase === "over" && !result) setTimeout(announce, 1200); });   // the old host dropped before announcing
 
     return {
+      resync(to) { ctx.send("sync", { score, left, result, phase, names }, to); },
       go() {                                                     // called on every client at the same time
-        phase = "run"; left = DURATION; render();
-        const t0 = Date.now();
-        tick = setInterval(() => {
-          left = Math.max(0, DURATION - Math.floor((Date.now() - t0) / 1000));
-          if (Date.now() - t0 >= DURATION * 1000) {
-            clearInterval(tick); phase = "over"; ctx.send("score", score[ctx.me.id]);
-            if (ctx.isHost) setTimeout(announce, 1200);           // give the last clicks a moment to arrive
-          }
-          render();
-        }, 200);
+        if (ctx.resumed && !ctx.isHost) { ctx.send("hello", null, ctx.hostId); return; }   // wait for the host's sync instead of restarting
+        t0 = Date.now(); left = DURATION; startClock();
       },
-      destroy() { clearInterval(tick); },
+      destroy() { clearInterval(tick); clearTimeout(sendT); },
     };
+
+    function startClock() {
+      phase = "run"; clearInterval(tick);
+      tick = setInterval(() => {
+        left = Math.max(0, DURATION - Math.floor((Date.now() - t0) / 1000));
+        if (Date.now() - t0 >= DURATION * 1000) {
+          clearInterval(tick); phase = "over"; sendScore();
+          if (ctx.isHost) setTimeout(announce, 1200);           // give the last clicks a moment to arrive
+        }
+        render();
+      }, 200);
+      render();
+    }
 
     function announce() {
       if (result) return;

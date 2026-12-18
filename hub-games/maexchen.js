@@ -607,10 +607,12 @@ export default {
     function go() {
       if (!ctx.isHost) return;
       if (st.phase === "over" && st.matchWinner) {
+        if (order.filter((x) => !st.gone.includes(x)).length < 2) { paintDOM(); return; }
         st.rounds = 0;
         for (const k of ids) st.pts[k] = 0;
         st.matchWinner = null;
         const present = order.filter((x) => !st.gone.includes(x));
+        if (present.length < 2) { paintDOM(); return; }
         st.seats = [present[0], present[1]];
         st.queue = present.slice(2); st.gone = [];
       } else if (st.phase === "over") {
@@ -775,21 +777,25 @@ export default {
     rootEl.appendChild(sndBtn);
 
     // ---- host migration / leaving ----
+    // the hidden rolls died with the old host (or this reload): a running round is voided without penalty
+    function voidRound() {
+      if (st.phase === "reveal" && !revealTimer) { st.phase = "over"; st.reveal = null; }
+      if (st.phase !== "play") return;
+      diceMemo.clear(); myDice = null; myDiceRound = null; myPick = null;
+      st.reveal = { reason: "transfer", d: null, loser: null };
+      st.phase = "reveal";
+      st.winnerSeat = null;
+      clearTimeout(revealTimer);
+      revealTimer = setTimeout(() => {
+        if (st.phase !== "reveal") return;
+        st.phase = "over";
+        st.reveal = null;
+        push();
+      }, 1600);
+    }
     ctx.onEvent("host", ({ you }) => {
       if (you) {
-        if (st.phase === "play") {
-          diceMemo.clear(); myDice = null; myDiceRound = null; myPick = null;
-          st.reveal = { reason: "transfer", d: null, loser: null };
-          st.phase = "reveal";
-          st.winnerSeat = null;
-          clearTimeout(revealTimer);
-          revealTimer = setTimeout(() => {
-            if (st.phase !== "reveal") return;
-            st.phase = "over";
-            st.reveal = null;
-            push();
-          }, 1600);
-        }
+        voidRound();
         if (ctx.isHost) push();
       }
       paintDOM();
@@ -814,13 +820,30 @@ export default {
       paintDOM();
       if (ctx.isHost) push();
     });
-    ctx.onEvent("join", () => paintDOM());
+    ctx.onEvent("join", ({ id }) => {                            // a dropped seat came back in time: let it play on
+      if (!ids.has(id) || !st.gone.includes(id)) return;
+      st.gone = st.gone.filter((x) => x !== id);
+      if (!st.seats.includes(id) && !st.queue.includes(id)) st.queue = [...st.queue, id];
+      if (ctx.isHost) push(); else paintDOM();
+    });
+
+    let resumedHost = false;
+    if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table, void the round in play
+      const c = clean(ctx.cachedState(), ids);
+      if (c) { st = c; resumedHost = true; voidRound(); }
+    }
 
     paintDOM();
     setTimeout(() => { try { rootEl.focus({ preventScroll: true }); } catch {} }, 80);
 
     return {
-      go() { paintDOM(); },
+      go() { if (resumedHost && ctx.isHost) push(); else paintDOM(); },
+      resync(to) {                                               // public state + the private roll of the player on turn
+        push();
+        if (st.phase !== "play") return;
+        const d = diceMemo.get(st.turn), id = st.seats[st.turn];
+        if (d && id !== me() && (to === undefined || to === id)) ctx.send("dice", { d, r: st.rounds }, id);
+      },
       destroy() {
         clearTimeout(revealTimer);
         window.removeEventListener("themechange", onTheme);

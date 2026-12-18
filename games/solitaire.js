@@ -42,7 +42,7 @@ initGame({
     title: "So wird gespielt",
     text: [
       "Lege alle vier Farben auf die Fundamente, jeweils von Ass bis König. In den Spalten absteigend und abwechselnd farbig stapeln. Lücken füllen je nach Regel nur Könige oder jede Karte. Vom Stapel ziehst du 1 oder 3 Karten; wie oft der Stapel umgedreht werden darf, ist wählbar.",
-      "Tasten: Leertaste Stapel ziehen · H Tipp · U zurück · N neues Spiel.",
+      "Tasten: Leertaste Stapel ziehen · H Tipp · U / Strg+Z zurück · N neues Spiel.",
     ],
   },
 });
@@ -103,6 +103,7 @@ let lastStatus = "", lastPointer = false;
 // cascade: bouncing cards after a win
 const FLY_MS = 260, FLIP_MS = 240;
 let flights = [], flips = [], cascade = [], winQueue = [];
+let autoArmed = false;   // auto-complete runs only after a real move, not after undo / new game
 let lastFlip = null;   // set by takeCards when a tableau card was turned face-up
 
 function addFlight(card, x0, y0, x1, y1, delay = 0, dur = FLY_MS, arc = 12) {
@@ -126,7 +127,7 @@ function newGame() {
   stock = deck.slice(k);
   waste = [];
   fnd = [[], [], [], []];
-  passNo = 1; moves = 0; undoStack = []; won = false;
+  passNo = 1; moves = 0; undoStack = []; won = false; autoArmed = false; hintKey = "";
   selected = null; drag = null; lastClick = null; hintMove = null; hintUntil = 0;
   flips = []; cascade = []; winQueue = []; flights = [];
   // deal: every card flies from the stock to its place, column by column
@@ -149,7 +150,7 @@ function undo() {
   if (!undoStack.length) { flashNote("nichts zum Zurücknehmen"); return; }
   const s = JSON.parse(undoStack.pop());
   tab = s.tab; fnd = s.fnd; stock = s.stock; waste = s.waste; passNo = s.passNo; moves = s.moves;
-  won = false; selected = null; hintMove = null;
+  won = false; selected = null; hintMove = null; autoArmed = false;
   flights = []; flips = []; cascade = []; winQueue = [];
   flashNote("");
 }
@@ -269,12 +270,13 @@ function tryMove(src, dest) {
   });
   if (flipped) flips.push({ card: flipped, t0: millis() + FLY_MS * 0.6, dur: FLIP_MS });
   moves++;
-  selected = null; hintMove = null;
+  selected = null; hintMove = null; autoArmed = true;
   if (fnd.every((f) => f.length === 13)) startWin();
   return true;
 }
 
 function startWin() {
+  if (won) return;
   won = true;
   celebrate(3);
   winQueue = [];
@@ -288,11 +290,11 @@ function autoFoundation(src) {
   return tryMove(src, { t: "fnd", s: cards[0].s });
 }
 
-// a legal move worth suggesting, or null
+// a legal move worth suggesting, or null: never pulls cards back from a foundation and
+// only shuffles tableau cards when that turns a face-down card or reaches a foundation
 function findHint() {
   const srcs = [];
   if (waste.length) srcs.push({ t: "waste" });
-  fnd.forEach((f, s) => { if (f.length) srcs.push({ t: "fnd", s }); });
   tab.forEach((col, c) => col.forEach((card, i) => { if (card.up) srcs.push({ t: "tab", c, i }); }));
   for (const src of srcs) {
     const cards = getCards(src);
@@ -300,13 +302,34 @@ function findHint() {
       const f = { t: "fnd", s: cards[0].s };
       if (legal(src, f)) return { from: src, to: f };
     }
+    const reveals = src.t === "tab" && src.i > 0 && !tab[src.c][src.i - 1].up;
+    if (src.t === "tab" && !reveals) continue;
     for (let c = 0; c < 7; c++) {
       const d = { t: "tab", c };
-      if (src.t === "tab" && src.i === 0 && !tab[c].length) continue;   // pointless shuffle of a whole column
       if (legal(src, d)) return { from: src, to: d };
     }
   }
   return null;
+}
+
+// findHint is a full scan; refreshStatus asks every frame, so remember the answer until the state changes
+let hintKey = "", hintCache = null;
+function cachedHint() {
+  const k = moves + "|" + undoStack.length + "|" + stock.length + "|" + waste.length + "|" + passNo;
+  if (k !== hintKey) { hintKey = k; hintCache = findHint(); }
+  return hintCache;
+}
+
+// once nothing is face-down and stock/waste are empty the rest is trivial: play it out
+function autoComplete() {
+  if (!autoArmed || won || drag || flights.length > 2 || stock.length || waste.length) return;
+  if (frameCount % 3 !== 0 || !tab.every((col) => col.every((c) => c.up))) return;
+  for (let c = 0; c < 7; c++) {
+    const i = tab[c].length - 1;
+    if (i < 0) continue;
+    const src = { t: "tab", c, i }, dest = { t: "fnd", s: tab[c][i].s };
+    if (legal(src, dest)) { tryMove(src, dest); return; }
+  }
 }
 
 function showHint() {
@@ -426,7 +449,7 @@ function mouseReleased() {
 function keyPressed() {
   if (keyCode === 27) { selected = null; flashNote(""); return false; }   // Escape drops the selection
   if (key === "n" || key === "N") { newGame(); return false; }
-  if (key === "u" || key === "U") { undo(); return false; }
+  if (key === "u" || key === "U" || ((key === "z" || key === "Z") && (keyIsDown(CONTROL) || keyIsDown(91)))) { undo(); return false; }
   if (key === " ") { clickStock(); return false; }
   if (key === "h" || key === "H") { showHint(); return false; }
 }
@@ -441,7 +464,7 @@ function refreshStatus() {
     state = "solved";
   } else {
     text = "Züge " + moves + " · Durchgang " + passNo + (RULE.passes ? "/" + RULE.passes : "") + " · " + found + "/52";
-    if (!canDraw() && !findHint()) { text = "keine Züge mehr · " + found + "/52"; state = "dead"; }
+    if (!canDraw() && !cachedHint()) { text = "keine Züge mehr · " + found + "/52"; state = "dead"; }
   }
   const key = text + "|" + state;
   if (key !== lastStatus) { lastStatus = key; setStatus(text, state); }
@@ -668,6 +691,7 @@ function draw() {
   const wantPointer = !!hov && hov.t !== "empty" && hov.t !== "down" && !(hov.t === "fnd" && !fnd[hov.s].length);
   if (wantPointer !== lastPointer) { lastPointer = wantPointer; cursor(wantPointer ? "pointer" : "default"); }
 
+  autoComplete();
   refreshStatus();
 }
 

@@ -884,6 +884,13 @@ export default {
       if (s && !s.bot) { s.ready = !!d.r; sendState(); }
     });
     ctx.onMessage("hello", ({ from }) => { if (isHost()) sendState(from); });
+    ctx.onEvent("join", (p) => {                              // returning seat: back as spectator, plays again next round
+      if (!isHost()) return;
+      const k = seatOf(p.id);
+      if (k >= 0) { seats[k].gone = false; seats[k].alive = false; }
+      else if (phase === "ready" && seats.length < 4) { seats.push(mkSeat(p.id, p.name, false)); recolor(); }
+      sendState();
+    });
     ctx.onEvent("leave", ({ id }) => {
       const k = seatOf(id);
       if (k < 0) return;
@@ -1415,6 +1422,7 @@ export default {
     raf = requestAnimationFrame(frame);
     let hello = 0;
     return {
+      resync(to) { if (isHost()) sendState(to); },
       go() {
         started = true;
         if (isHost()) sendState();

@@ -42,8 +42,8 @@ initGame({
 
 // ── state ───────────────────────────────────────────────────────────────────
 
-const ALIVE = new Map();   // "x,y" → age (1 = newborn)
-const FADING = new Map();  // "x,y" → fade timer (4 to 1)
+const ALIVE = new Map();   // numeric key (see key()) → age (1 = newborn)
+const FADING = new Map();  // numeric key → fade timer (4 to 1)
 let running  = false;
 let speed    = 8;          // gens/sec  (1–30)
 let genCount = 0;
@@ -111,11 +111,17 @@ onShapesLoaded = () => {
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
-const key  = (x, y) => x + "," + y;
-const set  = (x, y) => ALIVE.set(key(x,y), 1); // default age 1 on brush paint
+// numeric cell key (no string building / parsing per cell): coords limited to +-2^25
+const KOFF = 33554432, KMUL = 67108864;
+const key  = (x, y) => (x + KOFF) * KMUL + (y + KOFF);
+const keyX = k => Math.floor(k / KMUL) - KOFF;
+const keyY = k => (k % KMUL) - KOFF;
+let needsRedraw = true;    // set on any change so an idle, paused world isn't repainted at 60 fps
+const set  = (x, y) => { needsRedraw = true; ALIVE.set(key(x,y), 1); }; // default age 1 on brush paint
 const unset = (x, y) => {
   const k = key(x,y);
   if (ALIVE.has(k)) {
+    needsRedraw = true;
     ALIVE.delete(k);
     FADING.set(k, 4); // start ghost trail
   }
@@ -143,7 +149,7 @@ function worldToScreen(wx, wy, p) {
 function step() {
   const neighborCount = new Map();
   for (const k of ALIVE.keys()) {
-    const [x, y] = k.split(",").map(Number);
+    const x = keyX(k), y = keyY(k);
     for (let dy = -1; dy <= 1; dy++) {
       for (let dx = -1; dx <= 1; dx++) {
         if (dx === 0 && dy === 0) continue;
@@ -172,6 +178,7 @@ function step() {
 
   ALIVE.clear();
   for (const [k, v] of next) ALIVE.set(k, v);
+  needsRedraw = true;
   genCount++;
   updateStatus();
 }
@@ -236,6 +243,7 @@ new p5(function(p) {
 
     window.addEventListener("resize", () => {
       p.resizeCanvas(wrap.offsetWidth, wrap.offsetHeight);
+      needsRedraw = true;
     });
 
     wrap.addEventListener("contextmenu", e => e.preventDefault());
@@ -258,7 +266,12 @@ new p5(function(p) {
 
       if (pendingPreset && !isRightBtn) {
         const shape = findShape(pendingPreset);
-        if (shape) placePreset(shape.cells, ghostX, ghostY);
+        if (shape) {
+          // touch has no hover: derive the position from this event, not the last drawn frame
+          const g = ghostOrigin(shape, mx, my, p);
+          ghostX = g.x; ghostY = g.y;
+          placePreset(shape.cells, ghostX, ghostY);
+        }
         cancelPreset();
         return;
       }
@@ -309,6 +322,8 @@ new p5(function(p) {
     }, { passive: false });
   };
 
+  let lastSig = "";
+
   p.draw = function() {
     // simulation tick
     if (running) {
@@ -330,6 +345,12 @@ new p5(function(p) {
         FADING.set(k, fade - 1);
       }
     }
+
+    // skip the repaint while nothing moves (paused, no fade, pointer/camera/theme unchanged)
+    const sig = p.mouseX + "," + p.mouseY + "," + camX + "," + camY + "," + zoom + "," + pendingPreset + "," +
+      isDragging + "," + activeTool + "," + brushSize + "," + PAL.board + PAL.mint + PAL.aqua;
+    if (!running && !needsRedraw && !FADING.size && !stepKeyHeld && sig === lastSig) return;
+    lastSig = sig; needsRedraw = false;
 
     drawWorld(p);
     drawGhost(p);
@@ -366,7 +387,7 @@ new p5(function(p) {
 
     // 1. Draw fading trails first
     for (const [k, fade] of FADING.entries()) {
-      const [x, y] = k.split(",").map(Number);
+      const x = keyX(k), y = keyY(k);
       if (x < left || x > right || y < top || y > bot) continue;
       const sx = (x - camX) * zoom + cx;
       const sy = (y - camY) * zoom + cy;
@@ -384,7 +405,7 @@ new p5(function(p) {
 
     // 2. Draw active age-colored cells
     for (const [k, age] of ALIVE.entries()) {
-      const [x, y] = k.split(",").map(Number);
+      const x = keyX(k), y = keyY(k);
       if (x < left || x > right || y < top || y > bot) continue;
       const sx = (x - camX) * zoom + cx;
       const sy = (y - camY) * zoom + cy;
@@ -424,21 +445,24 @@ new p5(function(p) {
     }
   }
 
+  function ghostOrigin(shape, sx, sy, p) {
+    const cells = shape.cells;
+    const { x: wx, y: wy } = screenToWorld(sx, sy, p);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const [x, y] of cells) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    return { x: wx - Math.round((minX + maxX) / 2), y: wy - Math.round((minY + maxY) / 2) };
+  }
+
   function drawGhost(p) {
     if (!pendingPreset) return;
     const shape = findShape(pendingPreset);
     if (!shape) return;
     const cells = shape.cells;
-    const mx = p.mouseX, my = p.mouseY;
-    const { x: wx, y: wy } = screenToWorld(mx, my, p);
-
-    const minX = Math.min(...cells.map(([x]) => x));
-    const maxX = Math.max(...cells.map(([x]) => x));
-    const minY = Math.min(...cells.map(([, y]) => y));
-    const maxY = Math.max(...cells.map(([, y]) => y));
-    const offX = Math.round((minX + maxX) / 2);
-    const offY = Math.round((minY + maxY) / 2);
-    ghostX = wx - offX; ghostY = wy - offY;
+    const g = ghostOrigin(shape, p.mouseX, p.mouseY, p);
+    ghostX = g.x; ghostY = g.y;
 
     const cx = p.width / 2, cy = p.height / 2;
     p.noStroke();
@@ -481,6 +505,9 @@ new p5(function(p) {
   }
 
   p.keyPressed = function() {
+    const ae = document.activeElement;
+    if (ae && /^(INPUT|SELECT|TEXTAREA)$/.test(ae.tagName)) return;
+    if (p.keyIsDown(p.CONTROL) || p.keyIsDown(91) || p.keyIsDown(93)) return; // leave browser shortcuts alone
     if (p.key === " ") { toggleRun(); return false; }
     if (p.key === "." || p.key === ">") {
       if (!running && !stepKeyHeld) {
@@ -617,11 +644,13 @@ function randomFill() {
   document.getElementById("sl-speed").addEventListener("input", function() {
     speed = +this.value;
     document.getElementById("v-speed").textContent = speed + "/s";
+    saveState();
   });
 
   document.getElementById("sl-brush").addEventListener("input", function() {
     brushSize = +this.value;
     document.getElementById("v-brush").textContent = brushSize;
+    saveState();
   });
 
   // tool buttons
@@ -651,16 +680,23 @@ function randomFill() {
     if (v) v.textContent = speed + "/s";
   }
 
+  function saveState() { saveSettings("conway_state", { speed, brushSize }); }
+  const saved = loadSettings("conway_state");
+  if (typeof saved.speed === "number" && isFinite(saved.speed)) speed = saved.speed;
+  if (typeof saved.brushSize === "number" && isFinite(saved.brushSize)) brushSize = saved.brushSize;
+  syncSpeed(); syncBrush();
+
   // keyboard shortcuts
   window.addEventListener("keydown", e => {
-    if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return;
+    if (/^(INPUT|SELECT|TEXTAREA)$/.test(e.target.tagName)) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key === "d" || e.key === "D") document.getElementById("tool-draw").click();
     if (e.key === "e" || e.key === "E") document.getElementById("tool-erase").click();
     if (e.key === "r" || e.key === "R") document.getElementById("tool-random").click();
-    if (e.key === "b" || e.key === "B") { brushSize++; syncBrush(); }
-    if (e.key === "v" || e.key === "V") { brushSize--; syncBrush(); }
-    if (e.key === "+" || e.key === "=") { speed++; syncSpeed(); }
-    if (e.key === "-" || e.key === "_") { speed--; syncSpeed(); }
+    if (e.key === "b" || e.key === "B") { brushSize++; syncBrush(); saveState(); }
+    if (e.key === "v" || e.key === "V") { brushSize--; syncBrush(); saveState(); }
+    if (e.key === "+" || e.key === "=") { speed++; syncSpeed(); saveState(); }
+    if (e.key === "-" || e.key === "_") { speed--; syncSpeed(); saveState(); }
     if (e.key === " ")  e.preventDefault();
     if (e.key === "Escape") cancelPreset();
     if (e.key === "c" || e.key === "C") { clearGrid(); cancelPreset(); }

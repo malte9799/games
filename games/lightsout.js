@@ -42,6 +42,9 @@ let grid = [];               // grid[r][c] — true = lit
 let solutionSet = new Set(); // "r,c" presses that solve the current board (XOR-tracked)
 let totalMoves = 0;
 let gameOver = false;
+let best = 0, newBest = false;   // fewest moves per board size
+const bestKey = () => "lightsout_best_" + SIZE;
+function loadBest() { try { best = parseInt(localStorage.getItem(bestKey())) || 0; } catch { best = 0; } }
 let history = [];            // undo stack of { grid, solution, moves }
 let hintCell = null;
 let hintTimeout = 0;
@@ -83,6 +86,8 @@ function litCount() {
 
 function newGame() {
   totalMoves = 0;
+  newBest = false;
+  loadBest();
   gameOver = false;
   history = [];
   hintCell = null;
@@ -97,14 +102,15 @@ function newGame() {
   const minLit = Math.ceil(SIZE * SIZE * 0.25);
   const cells = [];
   for (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) cells.push([r, c]);
-  for (let attempt = 0; attempt < 30; attempt++) {
+  // never accept an all-off board, even when the "enough lights" check keeps failing
+  for (let attempt = 0; attempt < 200; attempt++) {
     grid = makeGrid(SIZE);
     solutionSet.clear();
     for (const [r, c] of shuffleArray(cells).slice(0, presses)) {
       toggleNode(r, c, false);
       solveStep(r, c);
     }
-    if (litCount() >= minLit) break;
+    if (litCount() >= (attempt < 30 ? minLit : 1)) break;
   }
 
   // staggered "power up" pop from the top-left on every new board
@@ -112,12 +118,16 @@ function newGame() {
   updateStatus();
 }
 
+function bestNote() {
+  return best ? (newBest ? " · new best!" : " · best " + best) : "";
+}
+
 function updateStatus() {
   if (gameOver) {
-    setStatus("circuit aligned in " + totalMoves + (totalMoves === 1 ? " move" : " moves"), "solved");
+    setStatus("circuit aligned in " + totalMoves + (totalMoves === 1 ? " move" : " moves") + bestNote(), "solved");
   } else {
     const lit = litCount();
-    setStatus(totalMoves + (totalMoves === 1 ? " move" : " moves") + " · " + lit + (lit === 1 ? " light" : " lights") + " on", null);
+    setStatus(totalMoves + (totalMoves === 1 ? " move" : " moves") + " · " + lit + (lit === 1 ? " light" : " lights") + " on" + (best ? " · best " + best : ""), null);
   }
 }
 
@@ -139,6 +149,10 @@ function pressCell(r, c) {
   if (litCount() === 0) {
     gameOver = true;
     solutionSet.clear();
+    if (!best || totalMoves < best) {
+      best = totalMoves; newBest = true;
+      try { localStorage.setItem(bestKey(), String(best)); } catch {}
+    }
     // difficulty ~ grid size (slider: 3-9)
     celebrate(1 + Math.round((SIZE - 3) / (9 - 3) * 2));
   }
@@ -402,7 +416,7 @@ function draw() {
   drawParticles();
 
   if (gameOver) {
-    drawBoardOverlay(ox, oy, boardW, boardW, "Circuit aligned", "solved in " + totalMoves + (totalMoves === 1 ? " move" : " moves"), PAL.mint);
+    drawBoardOverlay(ox, oy, boardW, boardW, newBest ? "New best!" : "Circuit aligned", "solved in " + totalMoves + (totalMoves === 1 ? " move" : " moves") + (newBest ? "" : bestNote()), PAL.mint);
   }
 }
 

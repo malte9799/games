@@ -257,6 +257,7 @@ function clean(d, ids) {
     chips: map(d.chips, (v) => num(v)), bets: map(d.bets, (v) => num(v)),
     pot: num(d.pot), cur: num(d.cur), minRaise: num(d.minRaise, 1),
     board: cards(d.board, 5), turn: ok(d.turn) ? d.turn : null, tms: num(d.tms, 0, 600000),
+    contrib: map(d.contrib, (v) => num(v)),
     fold: flag(d.fold), allin: flag(d.allin), sit: flag(d.sit), gone: flag(d.gone),
     shown: map(d.shown, (v) => cards(v, 2)),
     names: map(d.names, (v) => String(v).slice(0, 40)),
@@ -289,6 +290,7 @@ export default {
 
     // ---- host-only engine state ----
     let deck = [], hole = {}, contrib = {}, acted = {};
+    st.contrib = contrib;                                  // public copy of what everybody put in this hand (for refunds after a host change)
     let turnTimer = 0, nextTimer = 0, runTimer = 0;
     // ---- my private view ----
     let myHole = [], myHoleH = -1, myRaise = 0, raiseFor = "";
@@ -599,7 +601,7 @@ export default {
       st.sit = {}; st.fold = {}; st.allin = {}; st.bets = {}; st.shown = {}; st.results = []; st.last = {};
       for (const id of st.order) if (!(st.chips[id] > 0)) st.sit[id] = 1;
       deck = shuffle(Array.from({ length: 52 }, (_, i) => i));
-      hole = {}; contrib = {}; acted = {};
+      hole = {}; contrib = st.contrib = {}; acted = {};
       for (const id of alive) { hole[id] = [deck.pop(), deck.pop()]; contrib[id] = 0; }
       st.board = []; st.street = 0; st.pot = 0; st.cur = 0; st.minRaise = BB; st.winner = null; st.note = "";
       const live = (id) => alive.includes(id);
@@ -640,8 +642,8 @@ export default {
           clearTimeout(turnTimer);
           const inc = target - st.cur;
           pay(id, target - myBet);
-          if (inc >= st.minRaise) st.minRaise = inc;
-          st.cur = target; acted = {};
+          st.cur = target;
+          if (inc >= st.minRaise) { st.minRaise = inc; acted = {}; }     // a short all-in does not reopen the betting
           said = st.allin[id] ? "All-In" : "Raise " + target;
           note(`${pn(id)} ${st.allin[id] ? "geht ALL-IN mit" : st.cur - inc > 0 ? "erhöht auf" : "setzt"} ${target}.`);
         }
@@ -872,22 +874,29 @@ export default {
     applyHide();
 
     // ---- host migration / leaving ----
-    ctx.onEvent("host", ({ you }) => {
-      if (you) {
-        clearTimers();
-        deck = []; hole = {}; acted = {};
-        if (st.phase === "bet") {
-          // the new host never saw the deck or the hole cards: give the bets back, split the rest between those still in
+    // the hole cards and the deck died with the old host (or this reload): refund the hand by what everybody put in
+    function takeOver() {
+      clearTimers();
+      deck = []; hole = {}; acted = {};
+      if (st.phase === "wait") { startHand(); return; }
+      if (st.phase === "bet") {
+        const cm = st.contrib || {}, paid = Object.values(cm).reduce((a, b) => a + b, 0);
+        if (paid === st.pot) for (const id of Object.keys(cm)) st.chips[id] = (st.chips[id] | 0) + cm[id];
+        else {                                                // no contribution record: old fallback, split what is not in front of the players
           const back = st.pot - Object.values(st.bets).reduce((a, b) => a + b, 0);
           for (const id of Object.keys(st.bets)) st.chips[id] += st.bets[id];
           const still = st.order.filter(isLive);
           still.forEach((id, i) => { st.chips[id] += Math.floor(back / still.length) + (i === 0 ? back % still.length : 0); });
-          st.pot = 0; st.bets = {}; st.cur = 0; st.turn = null; st.tms = 0; st.phase = "show"; st.results = []; st.board = st.board.slice();
-          note("Der Gastgeber hat gewechselt – die Hand verfällt, Einsätze sind zurück.");
         }
-        if (st.phase === "show") nextTimer = setTimeout(startHand, 4000);
-        pushState();
-      } else paint();
+        contrib = st.contrib = {};
+        st.pot = 0; st.bets = {}; st.cur = 0; st.turn = null; st.tms = 0; st.phase = "show"; st.results = []; st.board = st.board.slice();
+        note("Der Gastgeber hat gewechselt – die Hand verfällt, Einsätze sind zurück.");
+      }
+      if (st.phase === "show") nextTimer = setTimeout(startHand, 4000);
+      pushState();
+    }
+    ctx.onEvent("host", ({ you }) => {
+      if (you) takeOver(); else paint();
     });
     ctx.onEvent("leave", ({ id }) => {
       if (!ids.has(id)) return;
@@ -907,11 +916,22 @@ export default {
     });
     ctx.onEvent("join", () => paint());
 
+    let resumedHost = false;
+    if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table instead of restarting at the start chips
+      const c = clean(ctx.cachedState(), ids);
+      if (c) { st = c; resumedHost = true; }
+    }
+
     paint();
     setTimeout(() => { try { rootEl.focus({ preventScroll: true }); } catch {} }, 80);
 
     return {
-      go() { if (ctx.isHost && st.phase === "wait") { startHand(); } else paint(); },
+      go() { if (ctx.isHost && resumedHost) takeOver(); else if (ctx.isHost && st.phase === "wait") { startHand(); } else paint(); },
+      resync(to) {                                               // public state + hole cards (everybody's when to is undefined)
+        pushState();
+        if (st.phase !== "bet") return;
+        for (const id of to === undefined ? Object.keys(hole) : [to]) if (id !== me() && hole[id]) ctx.send("hand", { h: st.hand, cards: hole[id] }, id);
+      },
       destroy() {
         clearTimers();
         try { if (AC) AC.close(); } catch {} AC = null;

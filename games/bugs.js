@@ -50,6 +50,15 @@ let history = [];     // undo stack of bug snapshots
 let seed = 0;
 let wasSolved = false;
 let shockwaves = [];
+let startMs = 0, endMs = 0;   // timer: first placement -> solved
+let hinted = false;           // hints void the best time
+let bestMs = 0, newBestMs = false;
+const bestKey = () => "bugs_best_" + size + "_" + numBugs + "_" + numRemove;
+function loadBestMs() { try { return parseInt(localStorage.getItem(bestKey())) || 0; } catch { return 0; } }
+function fmtTime(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+}
 let blockedFlash = null; // { i, j, t } — red flash on an illegal placement
 
 const PULL = 2;
@@ -92,7 +101,7 @@ function tryGenerate(h, strict, maxHome) {
   for (let n = 0; n < numRemove; n++) {
     if (strict) {
       // try the bugs in random order and take the first one that works
-      const order = b.map((_, k) => k).sort(() => 0.5 - random());
+      const order = shuffleArray(b.map((_, k) => k), random);
       let picked = false;
       for (const r of order) {
         const cell = b[r];
@@ -111,7 +120,7 @@ function tryGenerate(h, strict, maxHome) {
       if (hasNeighbour(cell.i, cell.j, b)) return null;
       removed.push({ i: cell.i, j: cell.j });
       b.splice(r, 1);
-      if (pullSafe(b, cell.i, cell.j) < 0) return null;
+      if (pullSafe(b, cell.i, cell.j) < 1) return null;   // a removal that pulls nothing would leave a dead placement
     }
   }
 
@@ -148,7 +157,7 @@ function buildGame() {
       let h = [];
       for (let i = 0; i < size; i++)
         for (let j = 0; j < size; j++) h.push({ i, j });
-      h = h.sort(() => 0.5 - random()).slice(0, numBugs);
+      h = shuffleArray(h, random).slice(0, numBugs);
 
       const res = tryGenerate(h, stage.strict, stage.maxHome);
       if (res) {
@@ -171,6 +180,8 @@ function restart() {
   placed = [];
   history = [];
   wasSolved = false;
+  startMs = endMs = 0;
+  hinted = false; newBestMs = false; bestMs = loadBestMs();
   shockwaves = [];
   blockedFlash = null;
   clearParticles();
@@ -194,6 +205,7 @@ function place(i, j) {
   }
   history.push(bugs.map(b => ({ ...b })));
   placed.push({ i, j });
+  if (!startMs) startMs = millis();
 
   const cs = cell();
   const cx = bx(i) + cs / 2, cy = bx(j) + cs / 2;
@@ -225,6 +237,7 @@ function isSolved() {
 // that path, rewind to the last placement that still matches it first.
 function hintStep() {
   if (isSolved()) return;
+  hinted = true;
   let k = 0;
   while (k < placed.length && k < solution.length && placed[k].i === solution[k].i && placed[k].j === solution[k].j) k++;
   if (k < placed.length) {
@@ -498,17 +511,24 @@ function draw() {
   drawParticles();
 
   if (solved) {
-    setStatus("solved — every bug is home", "solved");
     if (!wasSolved) {
       wasSolved = true;
+      endMs = millis();
+      const ms = Math.round(endMs - (startMs || endMs));
+      if (!hinted && ms > 0 && (!bestMs || ms < bestMs)) {
+        bestMs = ms; newBestMs = true;
+        try { localStorage.setItem(bestKey(), String(ms)); } catch {}
+      }
       // difficulty ~ placements (slider 1-14, presets are 3/4/6/8)
       celebrate(1 + Math.round((numRemove - 1) / (14 - 1) * 2));
     }
+    const bt = bestMs ? (newBestMs ? " · new best!" : " · best " + fmtTime(bestMs)) : "";
+    setStatus("solved in " + fmtTime(endMs - startMs) + bt, "solved");
   } else {
     const home = homes.filter(h => bugs.some(b => b.i === h.i && b.j === h.j)).length;
     const left = clicksLeft();
     if (left <= 0) setStatus(home + " / " + homes.length + " home · out of placements — undo or restart", "dead");
-    else setStatus(home + " / " + homes.length + " home · " + left + (left === 1 ? " placement" : " placements") + " left", null);
+    else setStatus(home + " / " + homes.length + " home · " + left + (left === 1 ? " placement" : " placements") + " left" + (startMs ? " · " + fmtTime(millis() - startMs) : "") + (bestMs ? " · best " + fmtTime(bestMs) : ""), null);
   }
 }
 

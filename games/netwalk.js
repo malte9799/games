@@ -12,6 +12,7 @@ initGame({
   ],
   buttons: [
     { id: "btn-reset", label: "New board", primary: true, onClick: () => newGame() },
+    { id: "btn-undo",  label: "Undo",                      onClick: () => undo() },
     { id: "btn-hint",  label: "Hint",                      onClick: () => confirmHint(getHint) },
   ],
   sliders: [
@@ -26,7 +27,7 @@ initGame({
     title: "How to play",
     text: [
       "Left-click rotates a pipe clockwise, right-click counter-clockwise. Power flows out from the gold source through pipes that line up — light every endpoint ring to bring the network online.",
-      "Keys: N new board · H hint.",
+      "Keys: N new board · U / Ctrl+Z undo · H hint.",
     ],
   },
 });
@@ -45,6 +46,11 @@ let SIZE = 7;
 }
 syncSliderUI();
 let moves = 0;
+let hinted = false;
+let rotHistory = [];   // undo stack of { r, c, prevRot, moves }
+let best = 0, newBest = false;   // fewest turns per board size
+const bestKey = () => "netwalk_best_" + SIZE;
+function loadBest() { try { best = parseInt(localStorage.getItem(bestKey())) || 0; } catch { best = 0; } }
 let cells = [];        // cells[r][c] = { conns: bitmask (solved orientation), rot: current rotation steps (0-3) }
 let sourceR = 0, sourceC = 0;
 let gameOver = false;
@@ -173,6 +179,10 @@ function newGame() {
   connectedSet = new Set();
   gameOver = false;
   moves = 0;
+  rotHistory = [];
+  hinted = false;
+  newBest = false;
+  loadBest();
   fillLevel = new Map();
   waveStart = new Map();
   waveOrigin = new Map();
@@ -279,12 +289,16 @@ function checkSolved() {
   return true;
 }
 
+function bestNote() {
+  return best ? (newBest ? " · new best!" : " · best " + best) : "";
+}
+
 function updateStatus() {
   if (gameOver) {
-    setStatus("network online in " + moves + (moves === 1 ? " turn" : " turns"), "solved");
+    setStatus("network online in " + moves + (moves === 1 ? " turn" : " turns") + bestNote(), "solved");
   } else {
     const total = countNonEmpty();
-    setStatus((connectedSet.size - 1) + " / " + (total - 1) + " pipes powered · " + moves + (moves === 1 ? " turn" : " turns"), null);
+    setStatus((connectedSet.size - 1) + " / " + (total - 1) + " pipes powered · " + moves + (moves === 1 ? " turn" : " turns") + (best ? " · best " + best : ""), null);
   }
 }
 
@@ -298,6 +312,9 @@ function rotateCell(r, c, dirSteps) {
   if (gameOver) return;
   const cell = cells[r][c];
   if (cell.conns === 0) return;
+  if (rotateMask(cell.conns, 1) === cell.conns) return;   // rotation-invariant piece (4-way cross): nothing changes, don't count a turn
+  rotHistory.push({ r, c, prevRot: cell.rot, moves });
+  if (rotHistory.length > 500) rotHistory.shift();
   cell.rot = (cell.rot + dirSteps + 4) % 4;
   moves++;
   const key = r + "," + c;
@@ -308,8 +325,31 @@ function rotateCell(r, c, dirSteps) {
   updateConnectivity();
   if (!gameOver && checkSolved()) {
     gameOver = true;
+    saveBest();
     celebrateNetwalk();
   }
+  updateStatus();
+}
+
+function saveBest() {
+  if (hinted || moves < 1) return;   // hints void the best
+  if (!best || moves < best) {
+    best = moves; newBest = true;
+    try { localStorage.setItem(bestKey(), String(best)); } catch {}
+  }
+}
+
+function undo() {
+  if (gameOver || !rotHistory.length) { flashNote(gameOver ? "Network is online — start a new board." : "Nothing to undo."); return; }
+  const { r, c, prevRot, moves: prevMoves } = rotHistory.pop();
+  const cell = cells[r][c];
+  const d = ((prevRot - cell.rot) % 4 + 4) % 4;
+  const steps = d === 3 ? -1 : d;
+  cell.rot = prevRot;
+  moves = prevMoves;
+  spinOffset.set(r + "," + c, -steps * (Math.PI / 2));
+  updateConnectivity();
+  resetHint();
   updateStatus();
 }
 
@@ -326,6 +366,7 @@ function celebrateNetwalk() {
 // source's neighbor first, then the next piece down that same branch, etc.
 function getHint() {
   if (gameOver) return;
+  hinted = true;
   const visited = new Set([sourceR + "," + sourceC]);
   const queue = [[sourceR, sourceC]];
   let qi = 0;
@@ -335,7 +376,8 @@ function getHint() {
     const cell = cells[r][c];
     // A 180° rotation of a straight pipe (N|S or E|W) looks and connects
     // identically to 0°, so it's not actually wrong — only rot 1 or 3 is.
-    const isWrong = isSymmetric(cell.conns) ? (cell.rot % 2 !== 0) : cell.rot !== 0;
+    // compare the actual connections so rotation-invariant pieces (crosses) are never "wrong"
+    const isWrong = currentConns(cell) !== cell.conns;
     if (isWrong) {
       best = [r, c];
       break;
@@ -360,10 +402,11 @@ function getHint() {
   const key = r + "," + c;
   const delta = ((0 - cell.rot) % 4 + 4) % 4; // steps needed to reach solved rot=0
   const steps = delta === 3 ? -1 : delta; // shortest visual turn (-1 == one CCW step)
+  rotHistory.push({ r, c, prevRot: cell.rot, moves });
   cell.rot = 0;
   spinOffset.set(key, -steps * (Math.PI / 2));
   updateConnectivity();
-  if (!gameOver && checkSolved()) { gameOver = true; celebrateNetwalk(); }
+  if (!gameOver && checkSolved()) { gameOver = true; saveBest(); celebrateNetwalk(); }
   updateStatus();
   flashNote("Fixed the nearest wrong connection.");
 }
@@ -607,7 +650,7 @@ function draw() {
 
   // solved overlay
   if (gameOver) {
-    drawBoardOverlay(ox, oy, boardW, boardW, "Network online", "every pipe powered in " + moves + " turns", PAL.mint);
+    drawBoardOverlay(ox, oy, boardW, boardW, newBest ? "New best!" : "Network online", "every pipe powered in " + moves + " turns" + (newBest ? "" : bestNote()), PAL.mint);
   }
 }
 
@@ -631,6 +674,11 @@ function mousePressed() {
 }
 
 function keyPressed() {
+  if (keyIsDown(CONTROL) || keyIsDown(91) || keyIsDown(93) || keyIsDown(ALT)) {
+    if (key === "z" || key === "Z") { undo(); return false; }
+    return;
+  }
+  if (key === "u" || key === "U") { undo(); return false; }
   if (key === "n" || key === "N") { newGame(); return false; }
   if (key === "h" || key === "H") { confirmHint(getHint); return false; }
 }

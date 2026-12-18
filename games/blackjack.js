@@ -95,6 +95,7 @@ function buildShoe() {
 }
 
 function give(hand, at, up = true) {
+  if (!shoe.length) buildShoe();
   const c = shoe.pop();
   hand.push({ r: c.r, s: c.s, x: G ? G.shoe.x : 0, y: G ? G.shoe.y : 0, at, up, flip: null });
 }

@@ -524,7 +524,7 @@ html[data-theme="brutal"] #home .card::before {
   transition: transform 0.7s var(--ease);
 }
 html[data-theme="brutal"] #home .card:hover::before,
-html[data-theme="brutal"] #home .card:focus-visible::before { transform: scaleX(1); }
+html[data-theme="brutal"] #home .card:focus-visible::before, html[data-theme="brutal"] #home .card:has(> .card-link:focus-visible)::before { transform: scaleX(1); }
 html[data-theme="brutal"] #home .card:hover { border-color: var(--ink); background-color: var(--board); }
 html[data-theme="brutal"] #home .card .preview { background: transparent; border-bottom: 1px solid var(--hairline); }
 html[data-theme="brutal"] #home .card canvas { transition: transform 0.9s var(--ease), opacity 0.4s; opacity: 0.9; }
@@ -742,7 +742,7 @@ html.design-pending body { visibility: hidden; }
   color: var(--ink);
 }
 .theme-opt:hover, .theme-opt:focus-visible { background: var(--panel-2); }
-.theme-opt[aria-checked="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
+.theme-opt[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: -2px; }
 /* sample tile: theme-sample.html rendered at 560x213 and scaled to the tile width (--s, set in themes.js) */
 .theme-frame {
   position: relative; display: block; width: 100%; height: calc(213px * var(--s, 0.47)); overflow: hidden;
@@ -775,3 +775,8 @@ html.design-pending body { visibility: hidden; }
 @media (max-width: 520px) { .theme-menu { grid-template-columns: 1fr; } }
 .theme-picker .theme-menu::-webkit-scrollbar { width: 8px; }
 .theme-picker .theme-menu::-webkit-scrollbar-thumb { background: var(--dim); border-radius: 8px; }
+
+/* touch: 40px minimum targets on coarse pointers */
+@media (pointer: coarse) {
+  .theme-btn { min-width: 40px; min-height: 40px; }
+}

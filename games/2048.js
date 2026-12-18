@@ -137,7 +137,7 @@ function slideRow(row) {
   for (let i = 0; i < src.length; i++) {
     const a = src[i], b = src[i + 1];
     if (b !== undefined && a === b) {
-      gained += a * 2;
+      gained += Math.abs(a) * 2;  // two negative tiles merging must still score positive
       groups.push({ count: 2, value: a * 2 });
       i++;
     } else if (b !== undefined && a === -b) {
@@ -251,7 +251,7 @@ function move(dir) {
   anim = moves;
   animT = 0;
   mergeCells = new Set(moves.filter(m => m.merged).map(m => m.toR + "," + m.toC));
-  for (const m of moves) if (m.merged) floaters.push({ r: m.toR, c: m.toC, text: "+" + m.value, life: 1.25 });
+  for (const m of moves) if (m.merged) floaters.push({ r: m.toR, c: m.toC, text: "+" + Math.abs(m.value), life: 1.25 });
 
   spawnCell = addTile(grid);
 
@@ -605,9 +605,13 @@ function drawTile(x, y, sz, v, alpha, scale) {
 }
 
 function keyPressed() {
+  if (keyIsDown(CONTROL) || keyIsDown(91) || keyIsDown(93) || keyIsDown(ALT)) {
+    if (keyCode === 90) { undo(); return false; }   // Ctrl/Cmd+Z; everything else stays a browser shortcut
+    return;
+  }
   if (won && !wonAcked && keyCode !== 78) { wonAcked = true; updateStatus(); return false; }
   if (keyCode === 78) { newGame(); return false; }
-  if (keyCode === 85 || (keyCode === 90 && (keyIsDown(91) || keyIsDown(17)))) { undo(); return false; }
+  if (keyCode === 85) { undo(); return false; }
   if (gameOver) return;
 
   if (keyCode === LEFT_ARROW  || key === "a" || key === "A") { move("left");  return false; }

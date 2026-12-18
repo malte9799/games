@@ -2,9 +2,13 @@
 <html lang="de">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta name="theme-color" content="#0f101e" />
-<link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+<meta name="description" content="Kleine Browser-Spiele: Puzzles, Karten- und Brettspiele, allein oder mit Freunden im Mehrspieler-Raum." />
+<meta property="og:title" content="Games" />
+<meta property="og:description" content="Kleine Browser-Spiele: Puzzles, Karten- und Brettspiele, allein oder mit Freunden im Mehrspieler-Raum." />
+<meta property="og:type" content="website" />
+<link rel="icon" href="favicon.svg" type="image/svg+xml" />
 <title>Games</title>
 <link rel="stylesheet" href="vendor/fonts.css" />
 <link rel="stylesheet" href="themes.css" />
@@ -126,7 +130,6 @@ if (_moving) {
 } else if (_gameName) {
   // Game view: hide the hub, let game.js build the shell into #app,
   // then dynamically load the selected game's script.
-  document.title = _gameName.charAt(0).toUpperCase() + _gameName.slice(1);
   document.getElementById("hub").style.display = "none";
   document.getElementById("app").style.display = "";
   const notFound = () => {

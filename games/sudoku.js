@@ -28,7 +28,7 @@ initGame({
     title: "How to play",
     text: [
       "Every row, column and box must contain each digit exactly once. Click a cell (or arrow-key around) and type a digit, or use the number pad. Each puzzle has exactly one solution.",
-      "Notes: toggle the Notes button (or Space), or hold Shift while typing, to pencil in candidates. “Errors” highlights clashing digits. Backspace erases.",
+      "Notes: toggle the Notes button (or Space), or hold Shift while typing, to pencil in candidates. “Errors” highlights clashing digits. Backspace erases. Keys: N new game · U undo · H hint.",
     ],
   },
 });
@@ -39,6 +39,10 @@ let BH = 3;   // box height (rows per box)
 let REMOVE = 50; // clues to try removing (capped by uniqueness)
 let notesMode = false;
 let startMs = 0, endMs = 0;
+let hinted = false;   // hints void the best time
+let bestMs = 0, newBestMs = false;
+const bestKey = () => "sudoku_best_" + N + "_" + REMOVE;
+function loadBestMs() { try { return parseInt(localStorage.getItem(bestKey())) || 0; } catch { return 0; } }
 
 let solution = [];   // [r][c] full solution 1..N
 let givens = [];      // [r][c] boolean — prefilled clue cells (locked)
@@ -210,6 +214,7 @@ function newGame() {
   selR = -1; selC = -1;
   solved = false;
   startMs = millis(); endMs = 0;
+  hinted = false; newBestMs = false; bestMs = loadBestMs();
   history = [];
   conflictCells = new Set();
   resetHint();
@@ -292,14 +297,18 @@ function checkSolved() {
 
 function updateStatus() {
   if (solved) {
-    setStatus("solved in " + fmtTime(endMs - startMs), "solved");
+    setStatus("solved in " + fmtTime(endMs - startMs) + bestNote(), "solved");
   } else if (showErrors && conflictCells.size > 0) {
     setStatus("clashing digits on the board", "dead");
   } else {
     let filled = 0;
     for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) if (board[r][c] !== 0) filled++;
-    setStatus(filled + " / " + (N * N) + " filled · " + fmtTime(millis() - startMs), null);
+    setStatus(filled + " / " + (N * N) + " filled · " + fmtTime(millis() - startMs) + (bestMs ? " · best " + fmtTime(bestMs) : ""), null);
   }
+}
+
+function bestNote() {
+  return bestMs ? (newBestMs ? " · new best!" : " · best " + fmtTime(bestMs)) : "";
 }
 
 function fmtTime(ms) {
@@ -322,8 +331,18 @@ function setCell(r, c, v) {
   history.push({ type: "value", r, c, prev: board[r][c], cleared, v });
   board[r][c] = v;
   recomputeConflicts();
-  if (!solved && checkSolved()) { solved = true; endMs = millis(); celebrateSudoku(); }
+  if (!solved && checkSolved()) { solved = true; endMs = millis(); saveBest(); celebrateSudoku(); }
   updateStatus();
+}
+
+function saveBest() {
+  const ms = Math.round(endMs - startMs);
+  bestMs = loadBestMs();
+  if (hinted || ms <= 0) return;
+  if (!bestMs || ms < bestMs) {
+    bestMs = ms; newBestMs = true;
+    try { localStorage.setItem(bestKey(), String(ms)); } catch {}
+  }
 }
 
 function celebrateSudoku() {
@@ -377,6 +396,7 @@ function giveHint() {
     : selR >= 0 && board[selR][selC] === 0 ? [selR, selC]
     : empties[Math.floor(Math.random() * empties.length)];
   selR = r; selC = c;
+  hinted = true;
   setCell(r, c, solution[r][c]);
   flashNote(wrong.length ? "Fixed a wrong digit." : "Filled one cell for you.");
 }
@@ -408,8 +428,14 @@ function keyPressed(e) {
     typeDigit(0);
     return false;
   }
+  if (keyIsDown(CONTROL) || keyIsDown(91) || keyIsDown(93) || keyIsDown(ALT)) {
+    if (key === "z" || key === "Z") { undo(); return false; }
+    return;   // other Ctrl/Cmd combos stay browser shortcuts
+  }
+  if (key === "n" || key === "N") { newGame(); return false; }
+  if (key === "u" || key === "U") { undo(); return false; }
+  if (key === "h" || key === "H") { confirmHint(giveHint); return false; }
   if (key === " ") { toggleNotesMode(); return false; }
-  if ((key === "z" || key === "Z") && (keyIsDown(CONTROL) || keyIsDown(91))) { undo(); return false; }
   if ([LEFT_ARROW, RIGHT_ARROW, UP_ARROW, DOWN_ARROW].includes(keyCode)) {
     if (selR < 0) { selR = 0; selC = 0; return false; }
     if (keyCode === LEFT_ARROW) { selC = (selC - 1 + N) % N; }
@@ -634,7 +660,7 @@ function draw() {
   drawNumberPad();
 
   if (solved) {
-    drawBoardOverlay(ox, oy, boardPx, boardPx, "Solved!", "in " + fmtTime(endMs - startMs), PAL.mint);
+    drawBoardOverlay(ox, oy, boardPx, boardPx, newBestMs ? "New best!" : "Solved!", "in " + fmtTime(endMs - startMs) + bestNote(), PAL.mint);
   }
 }
 

@@ -582,7 +582,7 @@ function evalForTurn(pos) {
 
 function quiesce(pos, alpha, beta, qdepth, deadline, ply) {
   nodes++;
-  if ((nodes & 2047) === 0 && now() > deadline) throw TIMEOUT;
+  if ((nodes & 127) === 0 && now() > deadline) throw TIMEOUT;
 
   const checked = inCheck(pos);
   const stand = evalForTurn(pos);
@@ -608,7 +608,7 @@ function quiesce(pos, alpha, beta, qdepth, deadline, ply) {
 
 function search(pos, depth, alpha, beta, ply, deadline) {
   nodes++;
-  if ((nodes & 2047) === 0 && now() > deadline) throw TIMEOUT;
+  if ((nodes & 127) === 0 && now() > deadline) throw TIMEOUT;
 
   const moves = legalMoves(pos);
   if (!moves.length) return inCheck(pos) ? -100000 + ply : 0;
@@ -626,7 +626,7 @@ function search(pos, depth, alpha, beta, ply, deadline) {
   return best;
 }
 
-function rootSearch(pos, depth, deadline) {
+function rootSearch(pos, depth, deadline, exact) {
   const moves = orderMoves(pos, legalMoves(pos));
   const out = [];
   let alpha = -Infinity;
@@ -634,7 +634,7 @@ function rootSearch(pos, depth, deadline) {
     const next = makeMove(pos, m);
     const score = -search(next, depth - 1, -Infinity, -alpha, 1, deadline);
     out.push({ move: m, score });
-    if (score > alpha) alpha = score;
+    if (!exact && score > alpha) alpha = score;   // full window when noise needs exact scores
   }
   return out;
 }
@@ -651,7 +651,7 @@ export function chooseMove(pos, level = 2) {
   let scored = moves.map((move) => ({ move, score: 0 }));
   for (let depth = 1; depth <= cfg.depth; depth++) {
     try {
-      scored = rootSearch(pos, depth, deadline);
+      scored = rootSearch(pos, depth, deadline, cfg.noise > 0);
     } catch (e) {
       if (e !== TIMEOUT) throw e;
       break;

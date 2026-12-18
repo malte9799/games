@@ -27,7 +27,7 @@ initGame({
     title: "How to play (Super mode)",
     text: [
       "Nine boards in one: the cell you pick inside a small board sends your opponent to the matching big-board position for their turn. Win three small boards in a row to win the game — if your target board is already decided, you may play anywhere open.",
-      "“vs Computer” makes O a bot; turn it off to pass the device back and forth. Keys: N new game · U undo.",
+      "“vs Computer” makes O a bot; turn it off to pass the device back and forth. Keys: N new game · U / Ctrl+Z undo.",
     ],
   },
 });
@@ -156,6 +156,7 @@ function playMove(b, i, byCpu) {
   if (checkLines(bigBoard, turn)) {
     winner = turn;
     winLine = LINES.find(line => line.every(idx => bigBoard[idx] === turn));
+    if (!vsCpu || turn === X) celebrate(1);
   } else if (bigBoard.every(v => v !== 0)) {
     winner = 3;
   } else {
@@ -444,15 +445,23 @@ function cpuChooseMove() {
 function minimaxMove(root, moves) {
   if (Math.random() < 0.15) return moves[Math.floor(Math.random() * moves.length)];
   const me = root.turn;
-  function score(st, depth) {
+  function score(st, depth, alpha, beta) {
     if (st.winner) return st.winner === 3 ? 0 : (st.winner === me ? 10 - depth : depth - 10);
-    const vals = simMoves(st).map(m => { const n = cloneSim(st); simPlay(n, m); return score(n, depth + 1); });
-    return st.turn === me ? Math.max(...vals) : Math.min(...vals);
+    const maxing = st.turn === me;
+    let best = maxing ? -Infinity : Infinity;
+    for (const m of simMoves(st)) {
+      const n = cloneSim(st); simPlay(n, m);
+      const v = score(n, depth + 1, alpha, beta);
+      if (maxing) { if (v > best) best = v; if (best > alpha) alpha = best; }
+      else { if (v < best) best = v; if (best < beta) beta = best; }
+      if (alpha >= beta) break;
+    }
+    return best;
   }
   let best = -Infinity, bestMoves = [];
   for (const m of moves) {
     const n = cloneSim(root); simPlay(n, m);
-    const v = score(n, 1);
+    const v = score(n, 1, -Infinity, Infinity);
     if (v > best) { best = v; bestMoves = [m]; } else if (v === best) bestMoves.push(m);
   }
   return bestMoves[Math.floor(Math.random() * bestMoves.length)];
@@ -533,7 +542,7 @@ function mousePressed() {
 
 function keyPressed() {
   if (key === "n" || key === "N") { newGame(); return false; }
-  if (key === "u" || key === "U") { undo(); return false; }
+  if (key === "u" || key === "U" || ((key === "z" || key === "Z") && (keyIsDown(CONTROL) || keyIsDown(91)))) { undo(); return false; }
 }
 
 // ---- state persistence ----

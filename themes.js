@@ -344,10 +344,18 @@ function designCard(el, game, i) {
 
 // Calls cb(canvas) once a home card's p5 preview has been created and drawn
 // (p5 starts on window load, which can be after the card was built).
-function previewCanvas(el, cb, tries = 150) {
+// previews are created lazily (home.js: only when the card scrolls near the viewport), so wait for the canvas
+// to appear instead of giving up after a few frames
+function previewCanvas(el, cb) {
   const c = el.querySelector(".preview canvas");
-  if (c) requestAnimationFrame(() => cb(c));
-  else if (tries > 0) requestAnimationFrame(() => previewCanvas(el, cb, tries - 1));
+  if (c) { requestAnimationFrame(() => cb(c)); return; }
+  const mo = new MutationObserver(() => {
+    const c2 = el.querySelector(".preview canvas");
+    if (!c2) return;
+    mo.disconnect();
+    requestAnimationFrame(() => cb(c2));
+  });
+  mo.observe(el, { childList: true, subtree: true });
 }
 
 function applyTheme(id, { save = true } = {}) {
@@ -371,7 +379,7 @@ function applyTheme(id, { save = true } = {}) {
     setTimeout(done, 2500);
   }
   if (save) { try { localStorage.setItem(THEME_KEY, t.id); } catch {} }
-  document.querySelectorAll(".theme-opt").forEach(b => b.setAttribute("aria-checked", String(b.dataset.theme === t.id)));
+  document.querySelectorAll(".theme-opt").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.theme === t.id)));
   window.dispatchEvent(new CustomEvent("themechange", { detail: t }));
 }
 
@@ -484,15 +492,15 @@ function mountThemePicker(container) {
   const wrap = document.createElement("div");
   wrap.className = "theme-picker";
   wrap.innerHTML = `
-    <button class="theme-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Change design">
+    <button class="theme-btn" type="button" aria-expanded="false" title="Change design">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.7-.9 1.4-1.8-.3-.9.2-1.8 1.2-1.8H17a4 4 0 0 0 4-4c0-5.5-4-10.4-9-10.4z"/>
         <circle cx="7.5" cy="11" r="1.2" fill="currentColor"/><circle cx="10" cy="7" r="1.2" fill="currentColor"/>
         <circle cx="14.5" cy="7" r="1.2" fill="currentColor"/><circle cx="17" cy="11" r="1.2" fill="currentColor"/>
       </svg><span>Design</span>
     </button>
-    <div class="theme-menu" role="menu">
-      ${THEMES.map(t => `<button class="theme-opt" type="button" role="menuitemradio" data-theme="${t.id}" aria-label="${t.name}" aria-checked="${t.id === THEME.id}">
+    <div class="theme-menu">
+      ${THEMES.map(t => `<button class="theme-opt" type="button" data-theme="${t.id}" aria-label="${t.name}" aria-pressed="${t.id === THEME.id}">
           <span class="theme-frame"><iframe data-src="theme-sample.html?design=${t.id}" title="${t.name}" tabindex="-1" aria-hidden="true" loading="lazy"></iframe></span>
         </button>`).join("")}
     </div>`;
