@@ -503,7 +503,12 @@ export default {
     let deck = [], discard = [], hands = {}, unoFlag = {}, drawnCard = null;
     let catchTimer = 0;
 
-    const push = () => { st.deckN = deck.length; ctx.send("state", st); paintDOM(); };
+    let catchAt = 0;                                           // absolute deadline of the UNO catch window (survives a host reload)
+    const push = () => {
+      st.deckN = deck.length;
+      if (ctx.isHost && st.phase === "play") ctx.persist({ deck, discard, hands, unoFlag, drawnCard, catchAt: st.catch ? catchAt : 0 });
+      ctx.send("state", st); paintDOM();
+    };
     const note = (t) => { st.note = t || ""; };
 
     function sendHand(id) {
@@ -595,18 +600,22 @@ export default {
         if (unoFlag[from]) { delete st.uno[from]; unoFlag[from] = false; }
         else {
           st.catch = from;
-          clearTimeout(catchTimer);
-          catchTimer = setTimeout(() => {                      // nobody caught them: they got away with it
-            if (st.catch !== from) return;
-            st.catch = null; unoFlag[from] = true; st.uno[from] = 1;
-            note(`${names[from] || "?"} hat UNO vergessen – ungeschoren davonkommen.`);
-            push();
-          }, CATCH_WINDOW);
+          armCatch(from, Date.now() + CATCH_WINDOW);
         }
       } else { unoFlag[from] = false; delete st.uno[from]; }
       advance(skips ? 2 : 1);
       snd.flick();
       push();
+    }
+
+    function armCatch(from, at) {
+      clearTimeout(catchTimer); catchAt = at;
+      catchTimer = setTimeout(() => {                          // nobody caught them: they got away with it
+        if (st.catch !== from) return;
+        st.catch = null; unoFlag[from] = true; st.uno[from] = 1;
+        note(`${names[from] || "?"} hat UNO vergessen – ungeschoren davonkommen.`);
+        push();
+      }, Math.max(0, at - Date.now()));
     }
 
     function applyDraw(from) {
@@ -795,12 +804,21 @@ export default {
     });
     ctx.onEvent("join", () => paintDOM());
 
-    let resumedHost = false;
+    let resumedHost = false, resumedSame = false;
     if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table; the hands are gone, so a running round is voided
       const c = clean(ctx.cachedState(), ids);
       if (c) {
         st = c; resumedHost = true;
-        if (st.phase === "play") {
+        const pd = ctx.persisted && ctx.persisted();
+        const ok = pd && Array.isArray(pd.deck) && Array.isArray(pd.discard) && pd.hands && st.order.every((id) => Array.isArray(pd.hands[id]));
+        if (st.phase === "play" && ok) {                         // same round: deck, hands and timers come back
+          deck = pd.deck; discard = pd.discard; hands = pd.hands; unoFlag = pd.unoFlag || {}; drawnCard = pd.drawnCard ?? null;
+          if (st.catch && st.order.includes(st.catch)) armCatch(st.catch, pd.catchAt || Date.now() + CATCH_WINDOW);
+          else st.catch = null;
+          if (st.drawn && (drawnCard == null || !(hands[st.drawn] || []).includes(drawnCard))) { st.drawn = null; drawnCard = null; }
+          if (hands[me()]) { myHand = hands[me()].slice(); myDrawn = st.drawn === me() ? drawnCard : null; }
+          resumedSame = true;
+        } else if (st.phase === "play") {
           st.phase = "over"; st.winner = null; st.catch = null; st.drawn = null;
           note("Der Gastgeber hat neu geladen – die Runde verfällt ungestraft.");
         }
@@ -814,7 +832,10 @@ export default {
       go() {
         // no setup screen: the host deals as soon as everybody is at the table
         if (ctx.isHost && st.phase === "setup") deal();
-        else if (resumedHost && ctx.isHost) push();
+        else if (resumedHost && ctx.isHost) {
+          push();
+          if (resumedSame) for (const id of st.order) if (hands[id] && id !== me()) sendHand(id);
+        }
         paintDOM();
       },
       resync(to) {                                               // public state + that player's hand (everybody's when to is undefined)

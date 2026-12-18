@@ -557,6 +557,7 @@ export default {
     const bump = (id) => ctx.send("hand", { h: st.hand, cards: hole[id] || [] }, id);
     function pushState() {
       const pub = { ...st, names: undefined };
+      if (ctx.isHost) ctx.persist({ deck, hole, acted, turnAt });
       ctx.send("state", pub);
       paint();
     }
@@ -578,16 +579,18 @@ export default {
       return p;
     }
 
-    function armTurn() {
+    let turnAt = 0;                                            // absolute deadline of the current turn (survives a host reload)
+    function armTurn(ms = TURN_MS) {
       clearTimeout(turnTimer);
-      st.tms = st.turn ? TURN_MS : 0;
+      st.tms = st.turn ? ms : 0;
+      turnAt = st.turn ? Date.now() + ms : 0;
       if (!st.turn) return;
       const who = st.turn;
       turnTimer = setTimeout(() => {
         if (st.phase !== "bet" || st.turn !== who) return;
         const to = st.cur - (st.bets[who] | 0);
         act(who, to <= 0 ? "call" : "fold", 0, true);
-      }, TURN_MS);
+      }, ms);
     }
 
     function startHand() {
@@ -916,17 +919,32 @@ export default {
     });
     ctx.onEvent("join", () => paint());
 
-    let resumedHost = false;
+    let resumedHost = false, resumedSame = false, resumedTurnAt = 0;
     if (ctx.resumed && ctx.isHost && ctx.cachedState) {          // reloaded host: restore the table instead of restarting at the start chips
       const c = clean(ctx.cachedState(), ids);
-      if (c) { st = c; resumedHost = true; }
+      if (c) {
+        st = c; resumedHost = true;
+        const pd = ctx.persisted && ctx.persisted();
+        if (pd && pd.hole && Array.isArray(pd.deck) && st.phase === "bet") {   // same hand: deck, hole cards and the turn clock come back
+          deck = pd.deck; hole = pd.hole; acted = pd.acted || {}; contrib = st.contrib = st.contrib || {};
+          myHole = hole[me()] || []; myHoleH = st.hand;
+          resumedSame = true; resumedTurnAt = pd.turnAt || 0;
+        }
+      }
     }
 
     paint();
     setTimeout(() => { try { rootEl.focus({ preventScroll: true }); } catch {} }, 80);
 
     return {
-      go() { if (ctx.isHost && resumedHost) takeOver(); else if (ctx.isHost && st.phase === "wait") { startHand(); } else paint(); },
+      go() {
+        if (ctx.isHost && resumedSame) {
+          if (st.turn) armTurn(Math.max(1500, resumedTurnAt - Date.now()));
+          else runTimer = setTimeout(endStreet, 1200);
+          pushState();
+          for (const id of Object.keys(hole)) if (id !== me()) bump(id);
+        } else if (ctx.isHost && resumedHost) takeOver(); else if (ctx.isHost && st.phase === "wait") { startHand(); } else paint();
+      },
       resync(to) {                                               // public state + hole cards (everybody's when to is undefined)
         pushState();
         if (st.phase !== "bet") return;

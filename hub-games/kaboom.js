@@ -749,7 +749,14 @@ export default {
         s: seats.map((s) => [s.id, s.name, s.bot ? 1 : 0, Math.round(s.x * 100), Math.round(s.y * 100), s.dir, s.alive ? 1 : 0, s.gone ? 1 : 0, s.wins, s.range, s.bombs, s.shoes, s.ready ? 1 : 0]),
       };
     }
-    const sendState = (to) => ctx.send("st", snapshot(), to);
+    // Host: der volle Stand liegt zusätzlich im Hub-Speicher, damit ein Reload des Hosts die laufende Runde nicht überschreibt
+    let lastPersist = 0;
+    const persistNow = () => {
+      if (!isHost() || !ctx.persist) return;
+      lastPersist = performance.now();
+      try { ctx.persist({ kb: 1, d: snapshot() }); } catch (e) { /* egal */ }
+    };
+    const sendState = (to) => { if (performance.now() - lastPersist > 900) persistNow(); return ctx.send("st", snapshot(), to); };
     function sendTick() {
       const p = [];
       for (const s of seats) p.push(Math.round(s.x * 100), Math.round(s.y * 100), s.dir, s.mov ? 1 : 0, s.alive ? 1 : 0);
@@ -771,6 +778,7 @@ export default {
         if (np === "over" && me && seats[wn] === me) { sfx.win(); try { if (typeof celebrate === "function") celebrate(1); } catch (e) { /* optional */ } }
         if (np === "match" && me && seats[mw] === me) { sfx.win(); try { if (typeof celebrate === "function") celebrate(3); } catch (e) { /* optional */ } }
         phase = np;
+        persistNow();
       }
       pl = left;
       if (wn !== undefined) roundWinner = wn;
@@ -779,6 +787,9 @@ export default {
 
     ctx.onMessage("st", ({ from, data: d }) => {
       if (!fromHost(from) || !d || !Array.isArray(d.s)) return;
+      applyState(d);
+    });
+    function applyState(d) {
       const list = d.s.filter(Array.isArray).slice(0, 4);
       const newRoundNow = (num(d.rd, 0, 9999, 0) | 0) !== round || !gotState;
       if (list.map((a) => String(a[0])).join("|") !== seats.map((s) => s.id).join("|")) { seats = list.map((a) => mkSeat(a[0], a[1], a[2])); snaps = []; }
@@ -822,7 +833,7 @@ export default {
       setPhase(PHASES[num(d.ph, 0, 5, 0) | 0], num(d.pl, 0, 10000, 0) / 100, wn, mw);
       if (newRoundNow) snaps = [];
       gotState = true;
-    });
+    }
     ctx.onMessage("t", ({ from, data: d }) => {
       if (!fromHost(from) || !gotState || !d || !Array.isArray(d.p)) return;
       const n = seats.length;
@@ -1418,6 +1429,8 @@ export default {
       if (dead) return;
       try { simulate(); if (performance.now() - lastFrame > 200) { renderBar(); renderOverlay(); } } catch (e) { console.error(e); }
     }, 1000 / 60);
+    const persistT = setInterval(() => { if (!dead && started) persistNow(); }, 1000);
+    window.addEventListener("pagehide", persistNow);
     buildSprites();
     raf = requestAnimationFrame(frame);
     let hello = 0;
@@ -1425,7 +1438,11 @@ export default {
       resync(to) { if (isHost()) sendState(to); },
       go() {
         started = true;
-        if (isHost()) sendState();
+        if (isHost()) {
+          const p = ctx.resumed && ctx.persisted ? ctx.persisted() : null;
+          if (p && p.kb && p.d && Array.isArray(p.d.s)) { try { applyState(p.d); } catch (e) { console.error(e); } }   // Host nach Reload: laufende Runde weiterführen
+          sendState();
+        }
         else {
           const ask = () => { if (!gotState) ctx.send("hello", null, ctx.hostId); };
           ask();
@@ -1433,7 +1450,7 @@ export default {
         }
       },
       destroy() {
-        dead = true; cancelAnimationFrame(raf); clearInterval(hello); clearInterval(timer);
+        dead = true; cancelAnimationFrame(raf); clearInterval(hello); clearInterval(timer); clearInterval(persistT); window.removeEventListener("pagehide", persistNow);
         window.removeEventListener("keydown", trackDown, true); window.removeEventListener("keyup", trackUp, true);
         window.removeEventListener("keydown", onKeyDown); window.removeEventListener("keyup", onKeyUp);
         window.removeEventListener("blur", onBlur); window.removeEventListener("themechange", onTheme);

@@ -857,6 +857,7 @@ export default {
     // to = one player (resync) or undefined = everybody
     function hostSend(to) {
       const pub = hostPub();
+      if (!to && ctx.isHost && hostState.phase !== "transfer") { try { ctx.persist({ hostState, gone: [...gone] }); } catch {} }
       ctx.send("state", pub, to);
       for (let i = 0; i < hostState.ids.length; i++) {
         const pid = hostState.ids[i];
@@ -1072,6 +1073,17 @@ export default {
     return {
       go() {
         if (!ctx.isHost) return;
+        const pd = ctx.resumed && ctx.persisted && ctx.persisted();
+        if (pd && pd.hostState && Array.isArray(pd.hostState.ids) && Array.isArray(pd.hostState.hands) && Array.isArray(pd.hostState.lives)
+            && Array.isArray(pd.hostState.deck) && Array.isArray(pd.hostState.discard)) {   // reloaded host: the very same round goes on
+          hostState = pd.hostState;
+          for (const g of pd.gone || []) gone.add(g);
+          const hs = hostState;
+          if (hs.phase === "roundEnd") later(() => { if (hostState === hs) hostNextRound(); }, 2500);
+          else if (hs.phase === "gameOver") later(() => ctx.end(), 4000);
+          hostBroadcast();
+          return;
+        }
         if (ctx.resumed && ctx.cachedState && ctx.cachedState()) { state = ctx.cachedState(); takeOver(); return; }
         hostState = { maxLives: 3, ids: ctx.players.map((p) => p.id), lives: ctx.players.map(() => 3), round: 0, seq: 0 };
         hostNewRound();

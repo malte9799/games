@@ -403,12 +403,21 @@
     const from = typeof m.f === "string" ? m.f : "";
     if (!from) return;
     if (from === R.selfId) return;
+    const wasAway = graceTimers.has(from) || (!!hostWait && from === R.hostId);   // a seat that dropped out is talking again
     tokenPeer.set(from, peer); peerTok.set(peer, from);     // every message teaches us where this seat talks from
     if (graceTimers.has(from)) { clearTimeout(graceTimers.get(from)); graceTimers.delete(from); }   // it is back
     if (hostWait && from === R.hostId) { clearTimeout(hostWait); hostWait = 0; ui.render(); }   // the host is back in time: no election
     const isHost = R.hostId === R.selfId;
     switch (m.t) {
       case "hi":
+        // our host is back after a reload: it lost the room in memory and only knows it was the host. Hand it the room
+        // as we see it ("room"), so it takes the room up again instead of opening an empty one after RESUME_WAIT.
+        if (wasAway && from === R.hostId && !isHost && !R.resync && R.status !== "connecting") net.send({ ...wireLobby(), t: "room" }, peer);
+        break;
+      case "room":                                            // (see "hi") we are that host, back after a reload
+        if (R.status !== "connecting" || !R.hostBack || String(m.hostId || "") !== R.selfId) break;
+        if (!Array.isArray(m.players) || !m.players.some((p) => p && String(p.id) === from)) break;   // only a seated player may hand it over
+        takeRoomBack(m);
         break;
       case "bye":                                             // left on purpose: no grace period
         if (R.players.some((p) => p.id === from)) { tokenPeer.delete(from); peerTok.delete(peer); dropPlayer(from); }
@@ -638,12 +647,30 @@
     if (R) return;
     const my = ++session;
     lastError = "";
-    R = { code: saved.code, selfId: saved.token, token: saved.token, name: saved.name, hostId: null, status: "connecting", game: cfg.game, options: null, players: [], max: cfg.max, avatar: myAvatar(), accessory: myAccessory(), color: myColor() };
+    R = { code: saved.code, selfId: saved.token, token: saved.token, name: saved.name, hostId: null, status: "connecting", game: cfg.game, options: null, players: [], max: cfg.max, avatar: myAvatar(), accessory: myAccessory(), color: myColor(), hostBack: !!saved.host };
     ui.render();
     netOpen(saved.code, saved.token, my).then(() => {
       if (my !== session || !R) return;
       connectTimer = setTimeout(() => { if (my === session && R && R.status === "connecting") becomeHost(); }, RESUME_WAIT);
     }, (e) => { if (e && e.message !== "stale") console.error(e); if (my === session) lose(t("netFail")); });   // keep the seat: "Neu verbinden" tries again
+  }
+
+  // a host back after a reload: take the room up again with the players and the running game the others kept
+  function takeRoomBack(m) {
+    clearTimeout(connectTimer);
+    R.hostBack = false;
+    R.hostId = R.selfId;
+    R.players = cleanPlayers(m.players);
+    if (!R.players.some((p) => p.id === R.selfId)) R.players.unshift({ id: R.selfId, name: R.name, avatar: R.avatar, accessory: R.accessory, color: R.color });
+    R.max = Math.min(12, m.max | 0 || R.max);
+    R.game = m.game ? String(m.game) : null;
+    R.options = m.options ?? null;
+    emit("join", playerOf(R.selfId));
+    if (m.status === "playing") onStart({ game: R.game, options: R.options, players: R.players, resumed: true });
+    else { R.status = "lobby"; emit("status", "lobby"); }
+    emit("game", R.game); emit("players", snapshot().players);
+    broadcastLobby();
+    ui.render();
   }
 
   function becomeHost() {
@@ -744,7 +771,12 @@
     hide() { this.open = false; this.linkJoin = false; if (this.el) this.el.classList.remove("show"); this.renderQR(); },
 
     render(prefill) {
-      if (R) { this.linkJoin = false; keep.set({ code: R.code, name: R.name, token: R.token, at: Date.now() }); }
+      if (R) {
+        this.linkJoin = false;
+        const prev = keep.get();                 // while connecting the host role is unknown: keep what we knew before the reload
+        const host = R.status === "connecting" ? !!(prev && prev.token === R.token && prev.host) : R.hostId === R.selfId;
+        keep.set({ code: R.code, name: R.name, token: R.token, host, at: Date.now() });
+      }
       dock.render();
       for (const b of this.buttons) { b.classList.toggle("mp-live", !!R && R.status !== "connecting"); b.classList.toggle("mp-down", !!R && !!(R.down || R.resync)); b.textContent = R ? t("lobbyBtn") : t("button"); }   // in a room the button says Lobby
       if (!this.el || !this.open) return;

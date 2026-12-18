@@ -317,7 +317,12 @@ that was dropped and comes back produces a `join` event. Hub games: guests and a
 received, `ctx.connected` is false while reconnecting (`ctx.send` then returns `false`). The object returned by `mount()` may
 have a host-side `resync(playerId)`: the hub calls it when a guest remounted resumed (via its `hub:resync` request) and
 `resync(undefined)` when the host itself reconnected and stayed host. It must resend the public state and that player's
-private data via `ctx.send(type, data, to)`, and be idempotent. Testing: `Multiplayer._debugDrop()` closes the socket,
+private data via `ctx.send(type, data, to)`, and be idempotent.
+A **reload** is resumed the same way (the room is kept per tab in `sessionStorage`, including whether you were the host).
+A host that reloads is handed the room back by the guests that waited for it (`room` message) and remounts the game
+with `ctx.resumed && ctx.isHost`. Everything only the host knows (deck, hands, hidden dice, secret word, timers as
+deadlines) must therefore be kept with `ctx.persist(data)` and restored from `ctx.persisted()` (same tab, per run,
+cleared when the game ends); fall back to the take-over path only when `persisted()` is null. Testing: `Multiplayer._debugDrop()` closes the socket,
 `Multiplayer._debugSilent(ms)` ignores incoming frames (half-open socket).
 
 | `on(event, fn)` → `off()` | subscribe to an event (`"*"` gets `(event, data)` for all), `onMessage(type, fn)` is shorthand for `"message:<type>"` |

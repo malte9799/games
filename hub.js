@@ -225,7 +225,14 @@ function cacheState(runId, data) { try { sessionStorage.setItem(STATE_KEY, JSON.
 function cachedState(runId) {
   try { const c = JSON.parse(sessionStorage.getItem(STATE_KEY) || "null"); return c && c.run === runId ? c : null; } catch { return null; }
 }
-function clearCachedState() { try { sessionStorage.removeItem(STATE_KEY); } catch {} }
+// A host's own memory of a run (deck, hands, hidden dice, secret word, fleet …): what nobody else may see, so no
+// "state" message carries it. ctx.persist(data) keeps it for this tab, ctx.persisted() hands it back after a reload.
+const PERSIST_KEY = "mp_game_persist";
+function persistData(runId, data) { try { sessionStorage.setItem(PERSIST_KEY, JSON.stringify({ run: runId, data })); } catch {} }
+function persistedData(runId) {
+  try { const c = JSON.parse(sessionStorage.getItem(PERSIST_KEY) || "null"); return c && c.run === runId ? c.data : null; } catch { return null; }
+}
+function clearCachedState() { try { sessionStorage.removeItem(STATE_KEY); sessionStorage.removeItem(PERSIST_KEY); } catch {} }
 
 function makeCtx(rt, players, options) {
   const clean = [];
@@ -235,6 +242,8 @@ function makeCtx(rt, players, options) {
     get resumed() { return !!rt.resumed; },     // this client reloaded / reconnected and came back into a running game
     get connected() { return MP.connected && !MP.reconnecting; },   // false while the connection is being restored (send() returns false then)
     cachedState: () => { const c = cachedState(rt.id); return c ? c.data : null; },   // last "state" this client sent or received in this run
+    persist: (data) => persistData(rt.id, data),   // this client's private memory of the run (JSON), survives a reload of this tab
+    persisted: () => persistedData(rt.id),         // what persist() stored in this run before the reload, or null
     get me() { return MP.me; },
     get isHost() { return MP.isHost; },
     get hostId() { return MP.state && MP.state.hostId; },
@@ -293,7 +302,7 @@ async function startGame({ game, options, players, resumed }) {
       if (c) MP.deliver(key("state"), c.data, MP.state.hostId);
       go();
       askResync(rt);
-    } else if (MP.isHost) { rt.timer = setTimeout(() => { if (run === rt && !rt.went) { MP.send(key("hub:go")); go(); } }, READY_TIMEOUT); maybeGo(); }
+    } else if (resumed) go();                                     // a host back after a reload: the guests are mid-game and never send hub:ready again else if (MP.isHost) { rt.timer = setTimeout(() => { if (run === rt && !rt.went) { MP.send(key("hub:go")); go(); } }, READY_TIMEOUT); maybeGo(); }
     else MP.send(key("hub:ready"), null, MP.state.hostId);
   } catch (e) {
     console.error(e);
@@ -370,3 +379,11 @@ for (const ev of ["players", "game", "status", "host", "join", "error", "reconne
 
 renderLobby();
 MP.openFromUrl();
+
+// index.html imports this module only after manifest.js and home.js, while multiplayer.js picks the room up again on
+// DOMContentLoaded. After a reload the room can therefore be back (and its "start" event long gone) before we listen:
+// mount the running game now, as a resumed one.
+{
+  const s = MP.state;
+  if (s && s.status === "playing" && !run) startGame({ game: s.game, options: s.options, players: s.players, resumed: true });
+}

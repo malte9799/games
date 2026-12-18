@@ -44,6 +44,8 @@ export default {
       get connected() { return ctx.connected !== false; },
       get players() { return ctx.players || []; },
       get state() { return { code: "", status: "playing", game: "kritzel", min: 2, max: 4, hostId: ctx.hostId, players: ctx.players || [] }; },
+      persist: (d) => ctx.persist && ctx.persist(d),
+      persisted: () => (ctx.persisted ? ctx.persisted() : null),
       endGame: () => ctx.end(),
       start: () => false,
       configure: () => {},

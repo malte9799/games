@@ -186,8 +186,12 @@ function wireNet() {
   MP.onMessage("seed", (m) => {
     if (!HUB() || !m.data) return;
     const sd = Number(m.data.seed) || ((Math.random() * 1e9) | 0);
-    if (sd === seed && phase !== "lobby" && grid) return;      // already on this sheet (a re-sent seed must not restart the round)
-    beginWith(sd, Number(m.data.secs), Number(m.data.t) || 0);
+    if (sd === seed && phase !== "lobby" && grid) {            // already on this sheet (a re-sent seed must not restart the round) — just adopt the host's board and clock
+      const t = Number(m.data.t) || 0;
+      if (!MP.isHost && m.data.g && t > 0 && phase !== "over") { if (phase === "countdown") { cd = 0; phase = "run"; } if (Math.abs(simT - t) > 1) simT = Math.min(t, secs); applySnap(m.data); }
+      return;
+    }
+    beginWith(sd, Number(m.data.secs), Number(m.data.t) || 0, m.data);
   });
   MP.onMessage("hello", (m) => { if (HUB() && MP.isHost) hubSyncTo(m.from); });   // a late or resumed guest asks for the round
   MP.on("join", (p) => { const q = painters.find((x) => x.id === p.id); if (q) q.alive = true; });   // returning seat paints again
@@ -208,17 +212,49 @@ function onStart(ev) {
 }
 
 // (re)start a round on a fresh seed; newSecs keeps every client on the same clock
-function beginWith(s, newSecs, t) {
+function beginWith(s, newSecs, t, snap) {
   if ([45, 75, 120].includes(newSecs)) secs = newSecs;
   seed = s;
   startRound();
-  if (t > 0) { cd = 0; phase = "run"; simT = Math.min(t, secs); }   // joined a running round: continue at the host's clock (painted cells start empty)
+  if (t > 0) { cd = 0; phase = "run"; simT = Math.min(t, secs); applySnap(snap); }   // joined a running round: continue at the host's clock and board
+}
+
+// the painted board as a compact string (one char per cell: 0..4 owner, 5 stain) + taken pickups [index, by]
+function snapOf() {
+  if (!grid) return null;
+  let g = "";
+  for (let i = 0; i < grid.length; i++) g += grid[i] === STAIN ? "5" : grid[i];
+  return { cols: COLS, rows: ROWS, g, tk: pickups.map((pk, i) => (pk.taken ? [i, pk.by] : null)).filter(Boolean) };
+}
+
+function applySnap(d) {
+  if (!d || !grid || typeof d.g !== "string" || d.cols !== COLS || d.rows !== ROWS || d.g.length !== grid.length) return;
+  for (let i = 0; i < grid.length; i++) {
+    if (grid[i] === STAIN) continue;                          // stains come from the seed itself
+    const v = d.g.charCodeAt(i) - 48;
+    grid[i] = v >= 1 && v <= 4 ? v : 0;
+  }
+  for (const [i, by] of d.tk || []) { const pk = pickups[i | 0]; if (pk) { pk.taken = true; pk.by = by | 0; } }
+  recountCounts();
+  rebuildPaintLayer();
+}
+
+// hub: this client's memory of the round (host reload continues it); written about once a second
+let lastSave = 0;
+function hubSave() {
+  if (!HUB() || !MP.persist || !grid || phase === "lobby") return;
+  const now = performance.now();
+  if (now - lastSave < 1000) return;
+  lastSave = now;
+  try {
+    MP.persist({ seed, secs, simT, phase, at: Date.now(), snap: snapOf(), ov: phase === "over" && overScores ? overScores.map((x) => ({ id: painters[x.idx].id, n: x.n })) : null });
+  } catch (e) { /* storage */ }
 }
 
 // hub host: bring one guest (or everybody) onto the current round: seed, length, clock, and the result if it is over
 function hubSyncTo(to) {
   if (!HUB() || !MP.isHost || phase === "lobby") return;
-  MP.send("seed", { seed, secs, t: phase === "run" ? simT : phase === "over" ? secs : 0 }, to);
+  MP.send("seed", { seed, secs, t: phase === "run" ? simT : phase === "over" ? secs : 0, ...(phase === "countdown" ? {} : snapOf()) }, to);
   if (phase === "over" && overScores) MP.send("over", { scores: overScores.map((s) => ({ id: painters[s.idx].id, n: s.n })) }, to);
 }
 
@@ -1276,6 +1312,7 @@ function draw() {
     MP.send("hello", null, MP.state && MP.state.hostId);
   }
 
+  hubSave();
   // clock
   if (phase === "countdown") {
     cd -= dt;
@@ -1571,6 +1608,15 @@ window.__kritzelHubInit = function () {
 window.__kritzelHubGo = function () {
   if (!HUB()) return;
   if (window.__KR_RESUMED__) {           // (re)mounted into a round that is already running: never reseed, ask the host instead
+    const q = MP.isHost && MP.persisted ? MP.persisted() : null;
+    if (q && q.seed && q.snap) {         // reloaded host: continue the very same round from its saved board and clock
+      const over = q.phase === "over" || (q.ov && q.ov.length);
+      const t = over ? q.secs : q.phase === "run" ? q.simT + (Date.now() - q.at) / 1000 : 0;
+      beginWith(q.seed, q.secs, t > 0 ? Math.max(0.01, t) : 0, q.snap);
+      if (over && q.ov) onNetOver({ scores: q.ov });
+      hubSyncTo();
+      return;
+    }
     if (!MP.isHost) { helloAt = performance.now(); MP.send("hello", null, MP.state && MP.state.hostId); }
     return;
   }
